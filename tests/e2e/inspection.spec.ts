@@ -403,6 +403,43 @@ test('模板快照、内部顺序与通用新增检查项，新任务执行新�
   expect(saved.photos.filter(item => item.taskId === saved.tasks[1].id)).toHaveLength(4);
 });
 
+test('已完成任务的步骤清单保留快照，切换历史任务不受待下发模板影响', async ({ page }) => {
+  await open(page); await fullTask(page);
+  const first = (await db(page)).tasks[0];
+  const checklist = page.locator('.step-section');
+  await page.getByRole('button', { name: '流程模板', exact: true }).click();
+  await page.getByLabel('第 3 步名称', { exact: true }).fill('新版指示灯检查');
+  await page.getByRole('button', { name: '保存模板', exact: true }).click();
+  await expect(page.getByText('模板已本地保存为 v2，只影响后续下发任务。', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '演示工作台', exact: true }).click();
+
+  async function expectSnapshot(task: Task) {
+    await expect(checklist).toContainText(`${task.templateSnapshot.steps.length} 步 · V${task.templateSnapshot.version} 快照`);
+    await expect(checklist.locator('.step-copy strong')).toHaveText(task.templateSnapshot.steps.map(step => step.title));
+    await expect(checklist.locator('button:disabled')).toHaveCount(0);
+  }
+  await expectSnapshot(first);
+  await page.reload();
+  await expect(page.getByRole('button', { name: '下发新任务', exact: true })).toBeVisible();
+  await expectSnapshot(first);
+  await checklist.getByRole('button', { name: '检查设备指示灯 已完成，查看记录', exact: true }).click();
+  const detail = page.getByRole('dialog', { name: '检查设备指示灯', exact: true });
+  await expect(detail).toContainText('已完成 · 只读');
+  await expect(detail.locator('img')).toHaveCount(1);
+  await page.keyboard.press('Escape');
+
+  await fullTask(page);
+  const second = (await db(page)).tasks[1];
+  await expectSnapshot(second);
+  await page.getByRole('combobox', { name: '切换查看任务', exact: true }).selectOption(first.id);
+  await expectSnapshot(first);
+  await page.getByLabel('巡检模板', { exact: true }).selectOption('chiller');
+  await expectSnapshot(first);
+  await page.getByRole('combobox', { name: '切换查看任务', exact: true }).selectOption(second.id);
+  await expectSnapshot(second);
+  await page.screenshot({ path: 'artifacts/verification-20261112/web-history-snapshot.png', fullPage: true });
+});
+
 test('报告 JSON、打印、历史只读和多任务隔离', async ({ page }) => {
   await open(page); await fullTask(page, true);
   const firstSaved = await db(page);

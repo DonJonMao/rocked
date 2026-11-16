@@ -49,7 +49,7 @@ export interface AndroidTaskDispatchEnvelope {
         maxExclusive?: boolean;
       }>;
     }>;
-    schedule?: { date: string; timeSlot: string; shift?: string };
+    schedule?: { date: string; timeSlot: string; shift?: string; engineer?: string };
   };
 }
 
@@ -112,6 +112,7 @@ export function toAndroidTaskDispatch(
           date: task.schedule.date,
           timeSlot: task.schedule.time,
           shift: task.schedule.shift,
+          ...(task.schedule.engineer !== undefined ? { engineer: task.schedule.engineer } : {}),
         },
       } : {}),
     },

@@ -133,6 +133,7 @@ data class InspectionSchedule(
     val date: String,
     val timeSlot: String,
     val shift: String? = null,
+    val engineer: String? = null,
 )
 
 data class StepCompletePayload(
@@ -652,6 +653,12 @@ object ProtocolCodec {
         val assetJson = json.getAsJsonObject("asset") ?: JsonObject()
         val assigneeJson = json.getAsJsonObject("assignee") ?: JsonObject()
         val scheduleJson = json.getAsJsonObject("schedule")
+        val engineer = scheduleJson?.get("engineer")?.let {
+            check(it.isJsonPrimitive && it.asJsonPrimitive.isString) {
+                "task.dispatch payload schedule.engineer 必须为字符串"
+            }
+            it.asString
+        }
         val steps = json.getAsJsonArray("steps")?.map { rawStep ->
             val stepJson = rawStep.asJsonObject
             val reqJson = stepJson.getAsJsonObject("requirements")
@@ -702,6 +709,7 @@ object ProtocolCodec {
                     date = it.get("date")?.asString.orEmpty(),
                     timeSlot = it.get("timeSlot")?.asString.orEmpty(),
                     shift = it.get("shift")?.takeUnless { value -> value.isJsonNull }?.asString,
+                    engineer = engineer,
                 )
             },
         )

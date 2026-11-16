@@ -21,7 +21,10 @@ describe('Android task.dispatch export', () => {
     expect(envelope.payload.asset.code).toBe('B4-CHILLER-1');
     expect(envelope.payload.steps).toHaveLength(state.tasks[0].templateSnapshot.steps.length);
     expect(envelope.payload.steps.flatMap(step => step.fields ?? []).length).toBeGreaterThan(0);
-    expect(envelope.payload.schedule).toEqual({ date: '2026-11-06', timeSlot: '09:30', shift: '白班' });
+    expect(envelope.payload.schedule).toEqual({ date: '2026-11-06', timeSlot: '09:30', shift: '白班', engineer: '王工' });
+    expect(JSON.parse(toAndroidTaskDispatchJson(state.tasks[0])).payload.schedule.engineer).toBe('王工');
+    const withoutEngineer = { ...state.tasks[0], schedule: { ...state.tasks[0].schedule!, engineer: undefined } };
+    expect(JSON.parse(toAndroidTaskDispatchJson(withoutEngineer)).payload.schedule).not.toHaveProperty('engineer');
   });
 
   it('emits valid JSON without browser-only task fields', () => {

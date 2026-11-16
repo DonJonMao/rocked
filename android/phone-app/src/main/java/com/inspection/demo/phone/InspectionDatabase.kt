@@ -55,6 +55,9 @@ interface TaskHistoryDao {
     @Query("SELECT * FROM inspection_task_history ORDER BY updatedAtEpochMs DESC")
     suspend fun loadAll(): List<TaskHistoryEntity>
 
+    @Query("SELECT * FROM inspection_task_history WHERE taskId = :taskId LIMIT 1")
+    suspend fun load(taskId: String): TaskHistoryEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entry: TaskHistoryEntity)
 }
@@ -92,6 +95,10 @@ interface SyncQueueDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entries: List<SyncQueueEntity>)
+
+    /** A repeated completion must never reset an uploaded report to pending. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIfAbsent(entry: SyncQueueEntity)
 
     @Query("DELETE FROM inspection_sync_queue")
     suspend fun clearAll()

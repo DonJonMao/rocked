@@ -1,0 +1,430 @@
+== shell syntax ==
+== environment and artifact preflight ==
+PASS  JDK 17 (17.0.21.0.3; JAVA_HOME=/opt/homebrew/opt/openjdk@17)
+PASS  Gradle Wrapper 可执行
+PASS  Android SDK 可用：/opt/homebrew/share/android-commandlinetools
+WARN  Rokid 企业 AK/SK 未完整配置或仍是占位值；手机端 SDK 初始化会拒绝继续
+WARN  报告同步 URL 为空；报告只保存在本地队列
+WARN  企业签名未配置；Release APK 将是 unsigned
+PASS  APK 可用：phone-app-debug.apk
+PASS  APK 可用：glass-app-debug.apk
+PASS  手机 APK 包名：com.inspection.demo.phone
+PASS  眼镜 APK 包名：com.inspection.demo.glass
+PASS  手机 APK SDK：min 24 / target 34
+PASS  眼镜 APK SDK：min 29 / target 34
+PASS  手机 APK 支持 VIEW 文件打开入口
+PASS  手机 APK 支持 SEND 文件分享入口
+PASS  手机 APK 支持 application/json 任务文件
+PASS  手机 APK 声明 Android 12/12L Wi-Fi P2P 所需定位权限
+PASS  手机 APK 未由应用主动申请蓝牙广播权限（SDK 可能合并声明）
+PASS  眼镜 APK 声明 android.permission.BLUETOOTH_SCAN
+PASS  眼镜 APK 声明 android.permission.BLUETOOTH_CONNECT
+PASS  眼镜 APK 声明 android.permission.NEARBY_WIFI_DEVICES
+PASS  四号楼目录已打入 APK 且与 Web seed SHA-256 一致
+WARN  当前未确认手机和 Glass3 两台设备；连接数据调试线后重试
+
+结果：0 个失败，4 个提醒
+== Gradle tests, lint and APKs ==
+Starting a Gradle Daemon, 1 busy and 3 stopped Daemons could not be reused, use --status for details
+Warning: SDK processing. This version only understands SDK XML versions up to 3 but an SDK XML file of version 4 was encountered. This can happen if you use versions of Android Studio and the command-line tools that were released at different times.
+> Task :protocol:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :protocol:preBuild UP-TO-DATE
+> Task :protocol:preDebugBuild UP-TO-DATE
+> Task :protocol:generateDebugResValues UP-TO-DATE
+> Task :protocol:generateDebugResources UP-TO-DATE
+> Task :protocol:packageDebugResources UP-TO-DATE
+> Task :protocol:parseDebugLocalResources UP-TO-DATE
+> Task :protocol:generateDebugRFile UP-TO-DATE
+> Task :protocol:compileDebugKotlin UP-TO-DATE
+> Task :protocol:javaPreCompileDebug UP-TO-DATE
+> Task :protocol:compileDebugJavaWithJavac NO-SOURCE
+> Task :protocol:bundleLibRuntimeToJarDebug UP-TO-DATE
+> Task :protocol:bundleLibCompileToJarDebug UP-TO-DATE
+> Task :protocol:preDebugUnitTestBuild UP-TO-DATE
+> Task :protocol:generateDebugUnitTestStubRFile UP-TO-DATE
+> Task :protocol:compileDebugUnitTestKotlin UP-TO-DATE
+> Task :protocol:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :protocol:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :protocol:processDebugJavaRes UP-TO-DATE
+> Task :protocol:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :protocol:testDebugUnitTest UP-TO-DATE
+> Task :protocol:preReleaseBuild UP-TO-DATE
+> Task :protocol:generateReleaseResValues UP-TO-DATE
+> Task :protocol:generateReleaseResources UP-TO-DATE
+> Task :protocol:packageReleaseResources UP-TO-DATE
+> Task :protocol:parseReleaseLocalResources UP-TO-DATE
+> Task :protocol:generateReleaseRFile UP-TO-DATE
+> Task :protocol:compileReleaseKotlin UP-TO-DATE
+> Task :protocol:javaPreCompileRelease UP-TO-DATE
+> Task :protocol:compileReleaseJavaWithJavac NO-SOURCE
+> Task :protocol:bundleLibRuntimeToJarRelease UP-TO-DATE
+> Task :protocol:bundleLibCompileToJarRelease UP-TO-DATE
+> Task :protocol:preReleaseUnitTestBuild UP-TO-DATE
+> Task :protocol:generateReleaseUnitTestStubRFile UP-TO-DATE
+> Task :protocol:compileReleaseUnitTestKotlin UP-TO-DATE
+> Task :protocol:javaPreCompileReleaseUnitTest UP-TO-DATE
+> Task :protocol:compileReleaseUnitTestJavaWithJavac NO-SOURCE
+> Task :protocol:processReleaseJavaRes UP-TO-DATE
+> Task :protocol:processReleaseUnitTestJavaRes UP-TO-DATE
+> Task :protocol:testReleaseUnitTest UP-TO-DATE
+> Task :protocol:test UP-TO-DATE
+> Task :phone-app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :phone-app:preBuild UP-TO-DATE
+> Task :phone-app:preDebugBuild UP-TO-DATE
+> Task :phone-app:generateDebugBuildConfig UP-TO-DATE
+> Task :protocol:writeDebugAarMetadata UP-TO-DATE
+> Task :phone-app:checkDebugAarMetadata UP-TO-DATE
+> Task :phone-app:generateDebugResValues UP-TO-DATE
+> Task :phone-app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :phone-app:generateDebugResources UP-TO-DATE
+> Task :phone-app:mergeDebugResources UP-TO-DATE
+> Task :phone-app:packageDebugResources UP-TO-DATE
+> Task :phone-app:parseDebugLocalResources UP-TO-DATE
+> Task :phone-app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :phone-app:extractDeepLinksDebug UP-TO-DATE
+> Task :protocol:extractDeepLinksDebug UP-TO-DATE
+> Task :protocol:processDebugManifest UP-TO-DATE
+> Task :phone-app:processDebugMainManifest UP-TO-DATE
+> Task :phone-app:processDebugManifest UP-TO-DATE
+> Task :phone-app:processDebugManifestForPackage UP-TO-DATE
+> Task :protocol:compileDebugLibraryResources UP-TO-DATE
+> Task :phone-app:processDebugResources UP-TO-DATE
+> Task :phone-app:kaptGenerateStubsDebugKotlin UP-TO-DATE
+> Task :phone-app:kaptDebugKotlin UP-TO-DATE
+> Task :phone-app:compileDebugKotlin UP-TO-DATE
+> Task :phone-app:javaPreCompileDebug UP-TO-DATE
+> Task :phone-app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :phone-app:bundleDebugClassesToRuntimeJar UP-TO-DATE
+> Task :phone-app:bundleDebugClassesToCompileJar UP-TO-DATE
+> Task :phone-app:kaptGenerateStubsDebugUnitTestKotlin UP-TO-DATE
+> Task :phone-app:kaptDebugUnitTestKotlin UP-TO-DATE
+> Task :phone-app:compileDebugUnitTestKotlin UP-TO-DATE
+> Task :phone-app:preDebugUnitTestBuild UP-TO-DATE
+> Task :phone-app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :phone-app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :phone-app:processDebugJavaRes UP-TO-DATE
+> Task :phone-app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :phone-app:testDebugUnitTest UP-TO-DATE
+> Task :phone-app:buildKotlinToolingMetadata UP-TO-DATE
+> Task :phone-app:preReleaseBuild UP-TO-DATE
+> Task :phone-app:generateReleaseBuildConfig UP-TO-DATE
+> Task :protocol:writeReleaseAarMetadata UP-TO-DATE
+> Task :phone-app:checkReleaseAarMetadata UP-TO-DATE
+> Task :phone-app:generateReleaseResValues UP-TO-DATE
+> Task :phone-app:mapReleaseSourceSetPaths UP-TO-DATE
+> Task :phone-app:generateReleaseResources UP-TO-DATE
+> Task :phone-app:mergeReleaseResources UP-TO-DATE
+> Task :phone-app:packageReleaseResources UP-TO-DATE
+> Task :phone-app:parseReleaseLocalResources UP-TO-DATE
+> Task :phone-app:createReleaseCompatibleScreenManifests UP-TO-DATE
+> Task :phone-app:extractDeepLinksRelease UP-TO-DATE
+> Task :protocol:extractDeepLinksRelease UP-TO-DATE
+> Task :protocol:processReleaseManifest UP-TO-DATE
+> Task :phone-app:processReleaseMainManifest UP-TO-DATE
+> Task :phone-app:processReleaseManifest UP-TO-DATE
+> Task :phone-app:processReleaseManifestForPackage UP-TO-DATE
+> Task :protocol:compileReleaseLibraryResources UP-TO-DATE
+> Task :phone-app:processReleaseResources UP-TO-DATE
+> Task :phone-app:kaptGenerateStubsReleaseKotlin UP-TO-DATE
+> Task :phone-app:kaptReleaseKotlin UP-TO-DATE
+> Task :phone-app:compileReleaseKotlin UP-TO-DATE
+> Task :phone-app:javaPreCompileRelease UP-TO-DATE
+> Task :phone-app:compileReleaseJavaWithJavac UP-TO-DATE
+> Task :phone-app:bundleReleaseClassesToRuntimeJar UP-TO-DATE
+> Task :phone-app:bundleReleaseClassesToCompileJar UP-TO-DATE
+> Task :phone-app:kaptGenerateStubsReleaseUnitTestKotlin UP-TO-DATE
+> Task :phone-app:kaptReleaseUnitTestKotlin UP-TO-DATE
+> Task :phone-app:compileReleaseUnitTestKotlin UP-TO-DATE
+> Task :phone-app:preReleaseUnitTestBuild UP-TO-DATE
+> Task :phone-app:javaPreCompileReleaseUnitTest UP-TO-DATE
+> Task :phone-app:compileReleaseUnitTestJavaWithJavac NO-SOURCE
+> Task :phone-app:processReleaseJavaRes UP-TO-DATE
+> Task :phone-app:processReleaseUnitTestJavaRes UP-TO-DATE
+> Task :phone-app:testReleaseUnitTest UP-TO-DATE
+> Task :phone-app:test UP-TO-DATE
+> Task :protocol:mergeDebugJniLibFolders UP-TO-DATE
+> Task :protocol:mergeDebugNativeLibs NO-SOURCE
+> Task :protocol:stripDebugDebugSymbols NO-SOURCE
+> Task :protocol:copyDebugJniLibsProjectAndLocalJars UP-TO-DATE
+> Task :protocol:extractDebugAnnotations UP-TO-DATE
+> Task :protocol:extractDeepLinksForAarDebug UP-TO-DATE
+> Task :protocol:mergeDebugGeneratedProguardFiles UP-TO-DATE
+> Task :protocol:mergeDebugConsumerProguardFiles UP-TO-DATE
+> Task :protocol:mergeDebugShaders UP-TO-DATE
+> Task :protocol:compileDebugShaders NO-SOURCE
+> Task :protocol:generateDebugAssets UP-TO-DATE
+> Task :protocol:packageDebugAssets UP-TO-DATE
+> Task :protocol:prepareDebugArtProfile UP-TO-DATE
+> Task :protocol:prepareLintJarForPublish UP-TO-DATE
+> Task :protocol:mergeDebugJavaResource UP-TO-DATE
+> Task :protocol:syncDebugLibJars UP-TO-DATE
+> Task :protocol:bundleDebugLocalLintAar UP-TO-DATE
+> Task :phone-app:preDebugAndroidTestBuild SKIPPED
+> Task :phone-app:generateDebugAndroidTestResValues UP-TO-DATE
+> Task :protocol:createFullJarDebug UP-TO-DATE
+> Task :protocol:writeDebugLintModelMetadata UP-TO-DATE
+> Task :phone-app:extractProguardFiles UP-TO-DATE
+> Task :phone-app:generateDebugAndroidTestLintModel UP-TO-DATE
+> Task :protocol:extractProguardFiles UP-TO-DATE
+> Task :protocol:generateDebugLintModel UP-TO-DATE
+> Task :phone-app:generateDebugLintReportModel UP-TO-DATE
+> Task :phone-app:generateDebugUnitTestLintModel UP-TO-DATE
+> Task :protocol:lintAnalyzeDebug UP-TO-DATE
+> Task :phone-app:lintAnalyzeDebug UP-TO-DATE
+> Task :phone-app:lintAnalyzeDebugAndroidTest UP-TO-DATE
+> Task :phone-app:lintAnalyzeDebugUnitTest UP-TO-DATE
+> Task :protocol:preDebugAndroidTestBuild UP-TO-DATE
+> Task :protocol:generateDebugAndroidTestResValues UP-TO-DATE
+> Task :protocol:generateDebugAndroidTestLintModel UP-TO-DATE
+> Task :protocol:generateDebugUnitTestLintModel UP-TO-DATE
+> Task :protocol:lintAnalyzeDebugAndroidTest UP-TO-DATE
+> Task :protocol:lintAnalyzeDebugUnitTest UP-TO-DATE
+> Task :phone-app:lintReportDebug UP-TO-DATE
+> Task :phone-app:lintDebug
+> Task :phone-app:lint
+> Task :glass-app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :glass-app:preBuild UP-TO-DATE
+> Task :glass-app:preDebugBuild UP-TO-DATE
+> Task :glass-app:generateDebugBuildConfig UP-TO-DATE
+> Task :glass-app:checkDebugAarMetadata UP-TO-DATE
+> Task :glass-app:generateDebugResValues UP-TO-DATE
+> Task :glass-app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :glass-app:generateDebugResources UP-TO-DATE
+> Task :glass-app:mergeDebugResources UP-TO-DATE
+> Task :glass-app:packageDebugResources UP-TO-DATE
+> Task :glass-app:parseDebugLocalResources UP-TO-DATE
+> Task :glass-app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :glass-app:extractDeepLinksDebug UP-TO-DATE
+> Task :glass-app:processDebugMainManifest UP-TO-DATE
+> Task :glass-app:processDebugManifest UP-TO-DATE
+> Task :glass-app:processDebugManifestForPackage UP-TO-DATE
+> Task :glass-app:processDebugResources UP-TO-DATE
+> Task :glass-app:compileDebugKotlin UP-TO-DATE
+> Task :glass-app:javaPreCompileDebug UP-TO-DATE
+> Task :glass-app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :glass-app:bundleDebugClassesToCompileJar UP-TO-DATE
+> Task :glass-app:preDebugAndroidTestBuild SKIPPED
+> Task :glass-app:generateDebugAndroidTestResValues UP-TO-DATE
+> Task :glass-app:generateDebugAndroidTestLintModel UP-TO-DATE
+> Task :glass-app:extractProguardFiles UP-TO-DATE
+> Task :glass-app:generateDebugLintReportModel UP-TO-DATE
+> Task :glass-app:preDebugUnitTestBuild UP-TO-DATE
+> Task :glass-app:generateDebugUnitTestLintModel UP-TO-DATE
+> Task :glass-app:lintAnalyzeDebug UP-TO-DATE
+> Task :glass-app:lintAnalyzeDebugAndroidTest UP-TO-DATE
+> Task :glass-app:lintAnalyzeDebugUnitTest UP-TO-DATE
+> Task :glass-app:lintReportDebug UP-TO-DATE
+> Task :glass-app:lintDebug
+> Task :glass-app:lint
+> Task :glass-app:mergeDebugNativeDebugMetadata NO-SOURCE
+> Task :glass-app:mergeDebugShaders UP-TO-DATE
+> Task :glass-app:compileDebugShaders NO-SOURCE
+> Task :glass-app:generateDebugAssets UP-TO-DATE
+> Task :glass-app:mergeDebugAssets UP-TO-DATE
+> Task :glass-app:compressDebugAssets UP-TO-DATE
+> Task :glass-app:processDebugJavaRes UP-TO-DATE
+> Task :glass-app:mergeDebugJavaResource UP-TO-DATE
+> Task :glass-app:checkDebugDuplicateClasses UP-TO-DATE
+> Task :glass-app:desugarDebugFileDependencies UP-TO-DATE
+> Task :glass-app:mergeDebugStartupProfile UP-TO-DATE
+> Task :glass-app:mergeExtDexDebug UP-TO-DATE
+> Task :protocol:bundleLibRuntimeToDirDebug UP-TO-DATE
+> Task :glass-app:dexBuilderDebug UP-TO-DATE
+> Task :glass-app:mergeLibDexDebug UP-TO-DATE
+> Task :glass-app:mergeProjectDexDebug UP-TO-DATE
+> Task :glass-app:mergeDebugJniLibFolders UP-TO-DATE
+> Task :protocol:copyDebugJniLibsProjectOnly UP-TO-DATE
+> Task :glass-app:mergeDebugNativeLibs NO-SOURCE
+> Task :glass-app:stripDebugDebugSymbols NO-SOURCE
+> Task :glass-app:validateSigningDebug UP-TO-DATE
+> Task :glass-app:writeDebugAppMetadata UP-TO-DATE
+> Task :glass-app:writeDebugSigningConfigVersions UP-TO-DATE
+> Task :glass-app:packageDebug UP-TO-DATE
+> Task :glass-app:createDebugApkListingFileRedirect UP-TO-DATE
+> Task :glass-app:assembleDebug UP-TO-DATE
+> Task :phone-app:mergeDebugNativeDebugMetadata NO-SOURCE
+> Task :phone-app:mergeDebugShaders UP-TO-DATE
+> Task :phone-app:compileDebugShaders NO-SOURCE
+> Task :phone-app:generateDebugAssets UP-TO-DATE
+> Task :phone-app:mergeDebugAssets UP-TO-DATE
+> Task :phone-app:compressDebugAssets UP-TO-DATE
+> Task :phone-app:mergeDebugJavaResource UP-TO-DATE
+> Task :phone-app:checkDebugDuplicateClasses UP-TO-DATE
+> Task :phone-app:desugarDebugFileDependencies UP-TO-DATE
+> Task :phone-app:mergeDebugStartupProfile UP-TO-DATE
+> Task :phone-app:mergeExtDexDebug UP-TO-DATE
+> Task :phone-app:mergeLibDexDebug UP-TO-DATE
+> Task :phone-app:dexBuilderDebug UP-TO-DATE
+> Task :phone-app:mergeProjectDexDebug UP-TO-DATE
+> Task :phone-app:mergeDebugJniLibFolders UP-TO-DATE
+> Task :phone-app:mergeDebugNativeLibs UP-TO-DATE
+> Task :phone-app:stripDebugDebugSymbols UP-TO-DATE
+> Task :phone-app:validateSigningDebug UP-TO-DATE
+> Task :phone-app:writeDebugAppMetadata UP-TO-DATE
+> Task :phone-app:writeDebugSigningConfigVersions UP-TO-DATE
+> Task :phone-app:packageDebug UP-TO-DATE
+> Task :phone-app:createDebugApkListingFileRedirect UP-TO-DATE
+> Task :phone-app:assembleDebug UP-TO-DATE
+> Task :protocol:bundleDebugAar UP-TO-DATE
+> Task :protocol:assembleDebug UP-TO-DATE
+> Task :protocol:createFullJarRelease UP-TO-DATE
+> Task :protocol:generateReleaseLintModel UP-TO-DATE
+> Task :phone-app:generateReleaseLintVitalReportModel UP-TO-DATE
+> Task :protocol:mergeReleaseJniLibFolders UP-TO-DATE
+> Task :protocol:mergeReleaseNativeLibs NO-SOURCE
+> Task :protocol:stripReleaseDebugSymbols NO-SOURCE
+> Task :protocol:copyReleaseJniLibsProjectAndLocalJars UP-TO-DATE
+> Task :protocol:extractDeepLinksForAarRelease UP-TO-DATE
+> Task :protocol:extractReleaseAnnotations UP-TO-DATE
+> Task :protocol:mergeReleaseGeneratedProguardFiles UP-TO-DATE
+> Task :protocol:mergeReleaseConsumerProguardFiles UP-TO-DATE
+> Task :protocol:mergeReleaseShaders UP-TO-DATE
+> Task :protocol:compileReleaseShaders NO-SOURCE
+> Task :protocol:generateReleaseAssets UP-TO-DATE
+> Task :protocol:packageReleaseAssets UP-TO-DATE
+> Task :protocol:prepareReleaseArtProfile UP-TO-DATE
+> Task :protocol:mergeReleaseJavaResource UP-TO-DATE
+> Task :protocol:syncReleaseLibJars UP-TO-DATE
+> Task :protocol:bundleReleaseLocalLintAar UP-TO-DATE
+> Task :protocol:lintVitalAnalyzeRelease UP-TO-DATE
+> Task :protocol:writeReleaseLintModelMetadata UP-TO-DATE
+> Task :protocol:generateReleaseLintVitalModel UP-TO-DATE
+> Task :phone-app:mergeReleaseJniLibFolders UP-TO-DATE
+> Task :protocol:copyReleaseJniLibsProjectOnly UP-TO-DATE
+> Task :phone-app:mergeReleaseNativeLibs UP-TO-DATE
+> Task :phone-app:stripReleaseDebugSymbols UP-TO-DATE
+> Task :phone-app:extractReleaseNativeSymbolTables UP-TO-DATE
+> Task :phone-app:mergeReleaseNativeDebugMetadata NO-SOURCE
+> Task :protocol:bundleLibRuntimeToDirRelease UP-TO-DATE
+> Task :phone-app:checkReleaseDuplicateClasses UP-TO-DATE
+> Task :phone-app:dexBuilderRelease UP-TO-DATE
+> Task :phone-app:desugarReleaseFileDependencies UP-TO-DATE
+> Task :phone-app:mergeReleaseStartupProfile UP-TO-DATE
+> Task :phone-app:mergeExtDexRelease UP-TO-DATE
+> Task :phone-app:mergeDexRelease UP-TO-DATE
+> Task :phone-app:mergeReleaseArtProfile UP-TO-DATE
+> Task :phone-app:mergeReleaseGlobalSynthetics UP-TO-DATE
+> Task :phone-app:compileReleaseArtProfile UP-TO-DATE
+> Task :phone-app:mergeReleaseShaders UP-TO-DATE
+> Task :phone-app:compileReleaseShaders NO-SOURCE
+> Task :phone-app:generateReleaseAssets UP-TO-DATE
+> Task :phone-app:mergeReleaseAssets UP-TO-DATE
+> Task :phone-app:compressReleaseAssets UP-TO-DATE
+> Task :phone-app:extractReleaseVersionControlInfo UP-TO-DATE
+> Task :phone-app:mergeReleaseJavaResource UP-TO-DATE
+> Task :phone-app:optimizeReleaseResources UP-TO-DATE
+> Task :phone-app:collectReleaseDependencies UP-TO-DATE
+> Task :phone-app:sdkReleaseDependencyData UP-TO-DATE
+> Task :phone-app:writeReleaseAppMetadata UP-TO-DATE
+> Task :phone-app:writeReleaseSigningConfigVersions UP-TO-DATE
+> Task :phone-app:packageRelease UP-TO-DATE
+> Task :phone-app:createReleaseApkListingFileRedirect UP-TO-DATE
+> Task :glass-app:buildKotlinToolingMetadata UP-TO-DATE
+> Task :glass-app:preReleaseBuild UP-TO-DATE
+> Task :glass-app:generateReleaseBuildConfig UP-TO-DATE
+> Task :glass-app:checkReleaseAarMetadata UP-TO-DATE
+> Task :glass-app:generateReleaseResValues UP-TO-DATE
+> Task :glass-app:mapReleaseSourceSetPaths UP-TO-DATE
+> Task :glass-app:generateReleaseResources UP-TO-DATE
+> Task :glass-app:mergeReleaseResources UP-TO-DATE
+> Task :glass-app:packageReleaseResources UP-TO-DATE
+> Task :glass-app:parseReleaseLocalResources UP-TO-DATE
+> Task :glass-app:createReleaseCompatibleScreenManifests UP-TO-DATE
+> Task :glass-app:extractDeepLinksRelease UP-TO-DATE
+> Task :glass-app:processReleaseMainManifest UP-TO-DATE
+> Task :glass-app:processReleaseManifest UP-TO-DATE
+> Task :glass-app:processReleaseManifestForPackage UP-TO-DATE
+> Task :glass-app:processReleaseResources UP-TO-DATE
+> Task :glass-app:compileReleaseKotlin UP-TO-DATE
+> Task :glass-app:javaPreCompileRelease UP-TO-DATE
+> Task :glass-app:compileReleaseJavaWithJavac UP-TO-DATE
+> Task :glass-app:generateReleaseLintVitalReportModel UP-TO-DATE
+> Task :glass-app:lintVitalAnalyzeRelease UP-TO-DATE
+> Task :glass-app:lintVitalReportRelease SKIPPED
+> Task :glass-app:lintVitalRelease SKIPPED
+> Task :glass-app:mergeReleaseJniLibFolders UP-TO-DATE
+> Task :glass-app:mergeReleaseNativeLibs NO-SOURCE
+> Task :glass-app:stripReleaseDebugSymbols NO-SOURCE
+> Task :glass-app:extractReleaseNativeSymbolTables NO-SOURCE
+> Task :glass-app:mergeReleaseNativeDebugMetadata NO-SOURCE
+> Task :glass-app:checkReleaseDuplicateClasses UP-TO-DATE
+> Task :glass-app:dexBuilderRelease UP-TO-DATE
+> Task :glass-app:desugarReleaseFileDependencies UP-TO-DATE
+> Task :glass-app:mergeReleaseStartupProfile UP-TO-DATE
+> Task :glass-app:mergeExtDexRelease UP-TO-DATE
+> Task :glass-app:mergeDexRelease UP-TO-DATE
+> Task :glass-app:mergeReleaseArtProfile UP-TO-DATE
+> Task :glass-app:mergeReleaseGlobalSynthetics UP-TO-DATE
+> Task :glass-app:compileReleaseArtProfile UP-TO-DATE
+> Task :glass-app:mergeReleaseShaders UP-TO-DATE
+> Task :glass-app:compileReleaseShaders NO-SOURCE
+> Task :glass-app:generateReleaseAssets UP-TO-DATE
+> Task :glass-app:mergeReleaseAssets UP-TO-DATE
+> Task :glass-app:compressReleaseAssets UP-TO-DATE
+> Task :glass-app:extractReleaseVersionControlInfo UP-TO-DATE
+> Task :glass-app:processReleaseJavaRes UP-TO-DATE
+> Task :glass-app:mergeReleaseJavaResource UP-TO-DATE
+> Task :glass-app:optimizeReleaseResources UP-TO-DATE
+> Task :glass-app:collectReleaseDependencies UP-TO-DATE
+> Task :glass-app:sdkReleaseDependencyData UP-TO-DATE
+> Task :glass-app:writeReleaseAppMetadata UP-TO-DATE
+> Task :glass-app:writeReleaseSigningConfigVersions UP-TO-DATE
+> Task :glass-app:packageRelease UP-TO-DATE
+> Task :glass-app:createReleaseApkListingFileRedirect UP-TO-DATE
+> Task :glass-app:assembleRelease UP-TO-DATE
+> Task :phone-app:lintVitalAnalyzeRelease
+> Task :phone-app:lintVitalReportRelease SKIPPED
+> Task :phone-app:lintVitalRelease SKIPPED
+> Task :phone-app:assembleRelease UP-TO-DATE
+
+BUILD SUCCESSFUL in 18s
+285 actionable tasks: 3 executed, 282 up-to-date
+== post-build artifact preflight ==
+PASS  JDK 17 (17.0.21.0.3; JAVA_HOME=/opt/homebrew/opt/openjdk@17)
+PASS  Gradle Wrapper 可执行
+PASS  Android SDK 可用：/opt/homebrew/share/android-commandlinetools
+WARN  Rokid 企业 AK/SK 未完整配置或仍是占位值；手机端 SDK 初始化会拒绝继续
+WARN  报告同步 URL 为空；报告只保存在本地队列
+WARN  企业签名未配置；Release APK 将是 unsigned
+PASS  APK 可用：phone-app-debug.apk
+PASS  APK 可用：glass-app-debug.apk
+PASS  手机 APK 包名：com.inspection.demo.phone
+PASS  眼镜 APK 包名：com.inspection.demo.glass
+PASS  手机 APK SDK：min 24 / target 34
+PASS  眼镜 APK SDK：min 29 / target 34
+PASS  手机 APK 支持 VIEW 文件打开入口
+PASS  手机 APK 支持 SEND 文件分享入口
+PASS  手机 APK 支持 application/json 任务文件
+PASS  手机 APK 声明 Android 12/12L Wi-Fi P2P 所需定位权限
+PASS  手机 APK 未由应用主动申请蓝牙广播权限（SDK 可能合并声明）
+PASS  眼镜 APK 声明 android.permission.BLUETOOTH_SCAN
+PASS  眼镜 APK 声明 android.permission.BLUETOOTH_CONNECT
+PASS  眼镜 APK 声明 android.permission.NEARBY_WIFI_DEVICES
+PASS  四号楼目录已打入 APK 且与 Web seed SHA-256 一致
+WARN  当前未确认手机和 Glass3 两台设备；连接数据调试线后重试
+
+结果：0 个失败，4 个提醒
+== offline field script smoke ==
+== explicit device-role preflight ==
+== debug serial routing ==
+== one-command field commissioning ==
+== release signature gate ==
+== diagnostics evidence ==
+FIELD SCRIPT SMOKE PASSED
+== Release signature check ==
+WARN  APK 尚未签名：phone-app-release-unsigned.apk
+WARN  APK 尚未签名：glass-app-release-unsigned.apk
+RELEASE SIGNATURE CHECK COMPLETED
+== APK hashes ==
+6c17af5f422f5f070c9e8291b928ccbe26cb60915235f73971ecaca9e0ea9861  phone-app/build/outputs/apk/debug/phone-app-debug.apk
+efc611571d89ecd7044ac52e01c2ac8985ddc05ea684565a7965ba6dde824f0e  glass-app/build/outputs/apk/debug/glass-app-debug.apk
+e848d034dd073f85771a667c1248129d32d39d063e763afac79dda4d6f224972  /Users/mao/projects/inspection-demo/android/phone-app/build/outputs/apk/release/phone-app-release-unsigned.apk
+4fd8651aa96ddc79593b42eadf5f2c30091c1979b22e7de15ed3471b049109fe  /Users/mao/projects/inspection-demo/android/glass-app/build/outputs/apk/release/glass-app-release-unsigned.apk
+== Candidate bundle ==
+候选包已同步：/Users/mao/projects/inspection-demo/artifacts/rokid-rc-20261106
+请在候选包根目录执行：sha256sum -c SHA256SUMS（没有 sha256sum 时使用 shasum -a 256 -c SHA256SUMS）
+apk/glass-app-debug.apk: OK
+apk/glass-app-release-unsigned.apk: OK
+apk/phone-app-debug.apk: OK
+apk/phone-app-release-unsigned.apk: OK
+HOST SMOKE PASSED

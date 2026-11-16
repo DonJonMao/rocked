@@ -118,6 +118,8 @@ cat > "$OUT_ABS/README.md" <<EOF
 - \`docs/local.properties.example\`：不含真实凭证的配置模板
 - \`docs/LEADERSHIP_STATUS.md\`：面向管理人员的当前进度说明
 
+企业授权和报告地址在生成 APK 时写入；交付包不含源码，修改现场配置文件不会更新已有 APK。配置变更须在源码工程重新构建、打包并安装，详见 docs/FIELD_HANDOFF.md。安装脚本结束也不代表真实设备验收通过。
+
 ## 交接前检查
 
 \`\`\`bash

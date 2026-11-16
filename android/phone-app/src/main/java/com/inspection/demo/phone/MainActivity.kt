@@ -57,6 +57,9 @@ class MainActivity : AppCompatActivity() {
     private var building4Assets = emptyList<Building4Catalog.AssetOption>()
     private lateinit var taskStore: PhoneTaskStore
     private lateinit var syncStore: PhoneSyncStore
+    private lateinit var dispatchRetry: DispatchRetryController
+    private val dispatchRetryHandler = Handler(Looper.getMainLooper())
+    private var destroyed = false
     private var ready = false
     private val heartbeatHandler = Handler(Looper.getMainLooper())
     private var lastHeartbeatAtEpochMs = 0L
@@ -161,10 +164,11 @@ class MainActivity : AppCompatActivity() {
         }
         InspectionSyncScheduler.enqueue(this)
         transport = RokidPhoneTransport(this).also {
-            it.onStatus = { message -> runOnUiThread { status.text = message } }
-            it.onMessage = { envelope -> runOnUiThread { handleMessage(envelope) } }
+            it.onStatus = { message -> runOnUiThread { if (!destroyed) status.text = message } }
+            it.onMessage = { envelope -> runOnUiThread { if (!destroyed) handleMessage(envelope) } }
             it.onHeartbeat = { _, heartbeat: DeviceHeartbeatPayload ->
                 runOnUiThread {
+                    if (destroyed) return@runOnUiThread
                     lastHeartbeatAtEpochMs = System.currentTimeMillis()
                     heartbeatHandler.removeCallbacks(heartbeatTimeout)
                     deviceStatus.text = "眼镜在线：${heartbeat.connection}；电量 ${heartbeat.batteryPercent}%；版本 ${heartbeat.appVersion}"
@@ -173,6 +177,7 @@ class MainActivity : AppCompatActivity() {
             }
             it.onLinkReady = {
                 runOnUiThread {
+                    if (destroyed) return@runOnUiThread
                     if (HeartbeatPolicy.isStale(lastHeartbeatAtEpochMs, System.currentTimeMillis())) {
                         deviceStatus.text = "眼镜连接已恢复，等待心跳"
                     }
@@ -193,6 +198,23 @@ class MainActivity : AppCompatActivity() {
                 stored
             }
         }
+        dispatchRetry = DispatchRetryController(
+            loadCurrent = {
+                if (!ready || destroyed) null else taskStore.load()?.let { state ->
+                    DispatchRetryController.Task(
+                        taskId = state.taskId,
+                        payload = state.payload,
+                        completed = state.payload.steps.isEmpty() || state.payload.steps.all { it.id in state.completedStepIds },
+                    )
+                }
+            },
+            send = { task ->
+                status.text = "正在下发已保存任务：${task.payload.template.name}；等待眼镜确认"
+                transport.sendDispatch(task.payload, task.taskId)
+            },
+            schedule = { delayMs, callback -> dispatchRetryHandler.postDelayed({ callback() }, delayMs) },
+            cancel = { dispatchRetryHandler.removeCallbacksAndMessages(null) },
+        )
         incomingTaskUri(intent)?.let(::importAndroidTask)
     }
 
@@ -229,6 +251,7 @@ class MainActivity : AppCompatActivity() {
     private fun initializeTransport() {
         transport.initialize { success ->
             runOnUiThread {
+                if (destroyed) return@runOnUiThread
                 ready = success
                 connectButton.isEnabled = success
                 p2pButton.isEnabled = success
@@ -272,7 +295,6 @@ class MainActivity : AppCompatActivity() {
             Building4Catalog(this).loadTask(templateId = templateId, assetId = assetId, taskId = taskId, schedule = schedule)
         }.onSuccess { payload ->
             dispatchTask(payload, taskId)
-            status.text = "已下发：${payload.template.name} / ${payload.asset.name}，共 ${payload.steps.size} 步"
         }.onFailure { error ->
             status.text = "读取四号楼目录失败：${error.message}"
         }
@@ -294,7 +316,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         exportReportButton.isEnabled = true
-        transport.sendDispatch(payload, taskId)
+        status.text = "任务已本地保存，正在下发：${payload.template.name} / ${payload.asset.name}，共 ${payload.steps.size} 步"
+        retryActiveDispatchIfNeeded()
     }
 
     /** File managers use VIEW/data; share sheets commonly use SEND/EXTRA_STREAM. */
@@ -331,8 +354,8 @@ class MainActivity : AppCompatActivity() {
         }
         exportReportButton.isEnabled = true
         if (ready) {
-            transport.sendDispatch(payload, taskId)
-            status.text = "任务已导入并下发：${payload.template.name} / ${payload.asset.name}"
+            status.text = "任务已导入并本地保存：${payload.template.name}；正在下发"
+            retryActiveDispatchIfNeeded()
         } else {
             status.text = "任务已导入并本地保存：${payload.template.name}；连接 Glass3 后自动下发"
         }
@@ -352,21 +375,20 @@ class MainActivity : AppCompatActivity() {
         return String(bytes.toByteArray(), Charsets.UTF_8)
     }
 
-    /** Re-send the durable active task after a control channel reconnects. */
+    /** Send the durable task and keep one retry until its matching positive ACK. */
     private fun retryActiveDispatchIfNeeded() {
-        if (!ready) return
+        if (!ready || destroyed || !::dispatchRetry.isInitialized) return
+        dispatchRetry.start()
         val state = taskStore.load() ?: return
         if (state.payload.steps.isEmpty()) return
         if (state.payload.steps.all { it.id in state.completedStepIds }) {
             // The final task.complete notification is idempotent. Re-send it
             // after a reconnect/process restart so a lost terminal message
             // cannot leave the glasses screen waiting forever.
-            status.text = "连接恢复，正在重试任务完成通知…"
+            status.text = "正在重试已完成任务的确认通知…"
             transport.sendTaskComplete(state.taskId)
             return
         }
-        status.text = "连接恢复，正在重试下发任务…"
-        transport.sendDispatch(state.payload, state.taskId)
     }
 
     private fun exportReport() {
@@ -397,11 +419,28 @@ class MainActivity : AppCompatActivity() {
                 check(envelope.commandId == ProtocolCommandIds.taskAck(taskId, ack.accepted)) {
                     "任务 ACK commandId 不匹配"
                 }
+                dispatchRetry.onAcknowledgement(envelope)
                 status.text = if (ack.accepted) {
                     "眼镜已确认任务：$taskId"
                 } else {
                     "眼镜未接受任务：${ack.reason.orEmpty()}"
                 }
+                // The glasses process can restart while the SDK link stays
+                // connected. Its durable task ACK is also a recovery handshake
+                // for a task.complete lost after the final step was saved.
+                TaskCompletionRecovery.onTaskAcknowledged(
+                    envelope,
+                    loadSnapshot = { acknowledgedTaskId ->
+                        taskStore.load(acknowledgedTaskId)?.let { state ->
+                            TaskCompletionRecovery.Snapshot(
+                                state.taskId,
+                                state.payload.steps.map { it.id },
+                                state.completedStepIds,
+                            )
+                        }
+                    },
+                    sendTaskComplete = transport::sendTaskComplete,
+                )
             }
             "task.start" -> {
                 val ack = ProtocolCodec.payload(envelope, TaskAckPayload::class.java) as TaskAckPayload
@@ -426,7 +465,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 val result = taskStore.markStepComplete(taskId, payload)
-                val state = taskStore.load()
+                val state = taskStore.load(taskId)
                 val total = state?.payload?.steps?.size ?: 0
                 val completed = state?.completedStepIds?.size ?: 0
                 val taskIsComplete = result.accepted && total > 0 && completed >= total
@@ -443,18 +482,10 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 if (taskIsComplete) {
-                    val generatedAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US)
-                        .format(java.util.Date())
-                    val queued = taskStore.buildReport(generatedAt)?.let {
-                        val enqueued = syncStore.enqueue(it)
-                        InspectionSyncScheduler.enqueue(this)
-                        enqueued
-                    } == true
-                    status.text = if (queued) {
-                        "眼镜已完成任务：$completed/$total；报告已加入待同步队列"
-                    } else {
-                        "眼镜已完成任务：$completed/$total"
-                    }
+                    // The durable report is already committed by the task
+                    // store. Scheduling is retried on Activity startup.
+                    InspectionSyncScheduler.enqueue(this)
+                    status.text = "眼镜已完成任务：$completed/$total；报告已加入待同步队列"
                 } else {
                     status.text = "眼镜完成步骤：$completed/$total（${payload.expectedStepId}）"
                 }
@@ -494,6 +525,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        ready = false
+        if (::dispatchRetry.isInitialized) dispatchRetry.close()
+        dispatchRetryHandler.removeCallbacksAndMessages(null)
         heartbeatHandler.removeCallbacksAndMessages(null)
         if (::transport.isInitialized) transport.release()
         super.onDestroy()

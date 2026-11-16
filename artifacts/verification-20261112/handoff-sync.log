@@ -1,0 +1,2 @@
+候选包已同步：/Users/mao/projects/inspection-demo/artifacts/rokid-rc-20261106
+请在候选包根目录执行：sha256sum -c SHA256SUMS（没有 sha256sum 时使用 shasum -a 256 -c SHA256SUMS）

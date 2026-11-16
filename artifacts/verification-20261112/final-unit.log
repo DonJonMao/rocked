@@ -1,0 +1,13 @@
+
+> wearable-inspection-demo@1.0.0 test
+> vitest run
+
+
+ RUN  v4.1.12 /Users/mao/projects/inspection-demo
+
+
+ Test Files  5 passed (5)
+      Tests  47 passed (47)
+   Start at  09:23:25
+   Duration  1.05s (transform 343ms, setup 390ms, import 469ms, tests 444ms, environment 1.77s)
+

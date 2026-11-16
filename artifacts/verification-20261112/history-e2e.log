@@ -1,0 +1,51 @@
+
+> wearable-inspection-demo@1.0.0 test:e2e
+> playwright test tests/e2e/inspection.spec.ts --grep 已完成任务的步骤清单 --output=artifacts/verification-20261112/history-results
+
+
+Running 1 test using 1 worker
+
+(node:24196) Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.
+(Use `node --trace-warnings ...` to show where the warning was created)
+  ✘  1 [chromium] › tests/e2e/inspection.spec.ts:406:1 › 已完成任务的步骤清单保留快照，切换历史任务不受待下发模板影响 (45.3s)
+
+
+  1) [chromium] › tests/e2e/inspection.spec.ts:406:1 › 已完成任务的步骤清单保留快照，切换历史任务不受待下发模板影响 ──────────────
+
+    Test timeout of 45000ms exceeded.
+
+    Error: locator.selectOption: Test timeout of 45000ms exceeded.
+    Call log:
+      - waiting for getByLabel('切换查看任务', { exact: true })
+
+
+      432 |   const second = (await db(page)).tasks[1];
+      433 |   await expectSnapshot(second);
+    > 434 |   await page.getByRole('combobox', { name: '切换查看任务', exact: true }).selectOption(first.id);
+          |                                                    ^
+      435 |   await expectSnapshot(first);
+      436 |   await page.getByLabel('巡检模板', { exact: true }).selectOption('chiller');
+      437 |   await expectSnapshot(first);
+        at /Users/mao/projects/inspection-demo/tests/e2e/inspection.spec.ts:434:52
+
+    attachment #1: screenshot (image/png) ──────────────────────────────────────────────────────────
+    artifacts/verification-20261112/history-results/inspection-已完成任务的步骤清单保留快照，切换历史任务不受待下发模板影响-chromium/test-failed-1.png
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+    Error Context: artifacts/verification-20261112/history-results/inspection-已完成任务的步骤清单保留快照，切换历史任务不受待下发模板影响-chromium/error-context.md
+
+    attachment #3: trace (application/zip) ─────────────────────────────────────────────────────────
+    artifacts/verification-20261112/history-results/inspection-已完成任务的步骤清单保留快照，切换历史任务不受待下发模板影响-chromium/trace.zip
+    Usage:
+
+        npx playwright show-trace artifacts/verification-20261112/history-results/inspection-已完成任务的步骤清单保留快照，切换历史任务不受待下发模板影响-chromium/trace.zip
+
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+  1 failed
+    [chromium] › tests/e2e/inspection.spec.ts:406:1 › 已完成任务的步骤清单保留快照，切换历史任务不受待下发模板影响 ───────────────
+npm notice
+npm notice New major version of npm available! 10.9.4 -> 12.2.2
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.2
+npm notice To update run: npm install -g npm@12.2.2
+npm notice

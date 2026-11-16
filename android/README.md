@@ -2,10 +2,10 @@
 
 这里是 Glass3 企业版的 Android 工程目录，包含 `protocol`、`phone-app` 和 `glass-app` 三个模块。当前本机已安装 JDK 17、Android SDK 34、Gradle Wrapper 和 `adb`；Android Studio 与真实 Glass3 设备仍待接入。协议、边界和启动顺序见上级的 [ANDROID_ROKID_ADAPTATION.md](../ANDROID_ROKID_ADAPTATION.md)。
 
-## 当前状态（2026-11-06）
+## 当前状态（2026-11-12）
 
 - Web 四号楼巡检流程已接入；Android 手机端、眼镜端和共享协议已完成本机联调准备。
-- 最新主机回归通过：协议 **41/41**、手机端 **10/10**、双端 lint、Debug/Release 构建、现场脚本演练和候选包校验全部通过。
+- 最新主机回归通过：协议 Debug/Release 各 **45/45**、手机端各 **25/25**、双端 lint、Debug/Release 构建、现场脚本演练和候选包校验全部通过。包括报告原子保存、旧队列迁移、后台重试和历史任务完成恢复；证据见 [本轮复核](../artifacts/verification-20261112/session-resume-review.md)。
 - 候选包在 `../artifacts/rokid-rc-20261106/`；四个 APK 的 SHA-256 以其中的 `SHA256SUMS` 为准。
 - 当前仍有四项现场条件未满足：企业 AK/SK、正式 HTTPS 报告地址、企业签名、真实 Android 手机与 Glass3。Release 目前是 unsigned，不能当正式发布包。
 - 手机和眼镜之间的 Rokid 客户端编号可在 `local.properties` 用 `rokid.clientId` 配置，默认是 `InspectionGlass`；两端必须使用同一个编号。
@@ -104,6 +104,8 @@ adb devices
 它会把手机和眼镜的型号、Android 版本、应用安装路径、权限、蓝牙/Wi-Fi/P2P 摘要和最近 300 行过滤日志写入 `../artifacts/field-diagnostics-时间戳/`；不读取或输出 AK/SK、token、签名密码，也不修改设备。
 
 手机端初始化需要企业 AK/SK；这类凭证不要提交到 Git，应通过本地 `local.properties` 或未纳入版本控制的配置注入。可复制 [local.properties.example](local.properties.example) 为 `local.properties` 后填写；示例默认不配置同步地址，不会误发网络请求。
+
+企业授权、客户端编号、报告地址和访问令牌均在构建时写入 APK；修改 `local.properties` 后须重新构建并安装。现场交付包不包含源码，不能靠补填配置来更新已有 APK。源码构建和现场安装的两套步骤见 [FIELD_HANDOFF.md](FIELD_HANDOFF.md)。
 
 若后端已提供报告接收接口，可在 `local.properties` 增加 `inspection.syncUrl=https://...`，可选填写 `inspection.syncToken`。手机端会在有网络时由 WorkManager 上传队列中的报告，携带 `Idempotency-Key: taskId`；URL 留空时只保留本地队列，不会发起网络请求。请求字段、HTTP 状态语义和幂等要求见 [REPORT_SYNC_CONTRACT.md](REPORT_SYNC_CONTRACT.md)。
 

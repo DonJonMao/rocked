@@ -97,4 +97,6 @@ dependencies {
     implementation("com.rokid.security:phone.sdk:2.2.2-E") { exclude(group = "org.slf4j") }
     implementation("com.google.code.gson:gson:2.10.1")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.work:work-testing:2.9.1")
 }

@@ -10,6 +10,8 @@ import { validateImage } from '../../src/features/captureImage';
 import { createInitialState } from '../../src/data/seed';
 import { applyCommand } from '../../src/domain/commands';
 import type { EvidencePhoto } from '../../src/domain/types';
+import App from '../../src/app/App';
+import * as InspectionContext from '../../src/app/InspectionContext';
 
 function assigned() {
   const seed = createInitialState();
@@ -132,6 +134,40 @@ describe('reusable inspection components', () => {
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /删除/ })).not.toBeInTheDocument();
     expect(screen.getByRole('img')).toHaveAttribute('src', 'blob:local-preview');
+  });
+
+  it('keeps archived execution steps on their snapshot when the next task uses another template', () => {
+    const seed = createInitialState();
+    const template = seed.templates.find(item => item.id === 'diesel')!;
+    const state = applyCommand(seed, {
+      type: 'dispatch', commandId: 'catalog-history', templateId: template.id,
+      assetId: template.assetIds![0], assigneeId: seed.assignees[0].id,
+      schedule: { date: '2026-11-12', time: template.timeSlots![0], shift: '白班' },
+    });
+    const task = state.tasks[0];
+    task.status = 'completed';
+    task.completedAt = '2026-11-12T08:00:00.000Z';
+    task.stepRecords.forEach(record => { record.status = 'completed'; record.confirmedAt = task.completedAt; });
+    const step = task.templateSnapshot.steps[1];
+    task.stepRecords[1].draft = { result: 'normal', note: '已归档的原任务记录' };
+    template.steps[1].title = '修改后的新任务检查项';
+    template.version = 2;
+    vi.spyOn(InspectionContext, 'useInspection').mockReturnValue({ state, pending: 0, execute: vi.fn() });
+
+    render(<App/>);
+    // A fresh page starts the dispatch form on the cabinet template while showing the latest task.
+    expect(screen.getByLabelText('巡检模板')).toHaveValue(seed.template.id);
+    const archivedStep = screen.getByRole('button', { name: `${step.title} 已完成，查看记录` });
+    expect(archivedStep).toBeEnabled();
+    expect(screen.getByText(`${task.templateSnapshot.steps.length} 步 · V1 快照`)).toBeInTheDocument();
+    fireEvent.click(archivedStep);
+    expect(screen.getByRole('dialog', { name: step.title })).toHaveTextContent('已归档的原任务记录');
+    fireEvent.click(screen.getByRole('button', { name: '关闭弹窗' }));
+
+    fireEvent.change(screen.getByLabelText('巡检模板'), { target: { value: template.id } });
+    expect(screen.getByRole('button', { name: `${step.title} 已完成，查看记录` })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /修改后的新任务检查项/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '下发新任务' })).toBeEnabled();
   });
 });
 

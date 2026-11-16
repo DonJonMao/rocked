@@ -1,6 +1,6 @@
 # inspection-demo Rokid Glass3 Enterprise 候选包
 
-生成日期：2026-11-07 20:53:22 +0800
+生成日期：2026-11-12 09:40:31 +0800
 
 这是本机最近一次同步的候选 APK 集合。文件名来自实际构建产物，Release 可能是已签名的 `*-release.apk`，也可能是未签名的 `*-release-unsigned.apk`。
 
@@ -14,6 +14,8 @@
 - `docs/FIELD_HANDOFF.md`：现场资料、安装和验收清单
 - `docs/local.properties.example`：不含真实凭证的配置模板
 - `docs/LEADERSHIP_STATUS.md`：面向管理人员的当前进度说明
+
+企业授权和报告地址在生成 APK 时写入；交付包不含源码，修改现场配置文件不会更新已有 APK。配置变更须在源码工程重新构建、打包并安装，详见 docs/FIELD_HANDOFF.md。安装脚本结束也不代表真实设备验收通过。
 
 ## 交接前检查
 

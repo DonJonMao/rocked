@@ -1,0 +1,24 @@
+PASS  JDK 17 (17.0.21.0.3; JAVA_HOME=/opt/homebrew/opt/openjdk@17)
+PASS  Gradle Wrapper 可执行
+PASS  Android SDK 可用：/opt/homebrew/share/android-commandlinetools
+WARN  Rokid 企业 AK/SK 未完整配置或仍是占位值；手机端 SDK 初始化会拒绝继续
+WARN  报告同步 URL 为空；报告只保存在本地队列
+WARN  企业签名未配置；Release APK 将是 unsigned
+PASS  APK 可用：phone-app-debug.apk
+PASS  APK 可用：glass-app-debug.apk
+PASS  手机 APK 包名：com.inspection.demo.phone
+PASS  眼镜 APK 包名：com.inspection.demo.glass
+PASS  手机 APK SDK：min 24 / target 34
+PASS  眼镜 APK SDK：min 29 / target 34
+PASS  手机 APK 支持 VIEW 文件打开入口
+PASS  手机 APK 支持 SEND 文件分享入口
+PASS  手机 APK 支持 application/json 任务文件
+PASS  手机 APK 声明 Android 12/12L Wi-Fi P2P 所需定位权限
+PASS  手机 APK 未由应用主动申请蓝牙广播权限（SDK 可能合并声明）
+PASS  眼镜 APK 声明 android.permission.BLUETOOTH_SCAN
+PASS  眼镜 APK 声明 android.permission.BLUETOOTH_CONNECT
+PASS  眼镜 APK 声明 android.permission.NEARBY_WIFI_DEVICES
+PASS  四号楼目录已打入 APK 且与 Web seed SHA-256 一致
+FAIL  adb 设备不足：当前 0 台，需要手机和 Glass3 两台设备
+
+结果：1 个失败，3 个提醒

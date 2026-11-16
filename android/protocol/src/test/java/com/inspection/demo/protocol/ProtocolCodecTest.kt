@@ -1,5 +1,6 @@
 package com.inspection.demo.protocol
 
+import com.google.gson.JsonParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -74,7 +75,7 @@ class ProtocolCodecTest {
             InspectionAsset("a1", "ASSET-A01", "机柜 A01", "示例机房"),
             InspectionAssignee("u1", "张工"),
             listOf(InspectionStep("s1", "asset_check", "确认设备", "核对资产码", StepRequirements())),
-            schedule = InspectionSchedule("2026-11-05", "10:00", "常规班"),
+            schedule = InspectionSchedule("2026-11-05", "10:00", "常规班", engineer = "王工"),
         )
         val raw = ProtocolCodec.encode(
             ProtocolEnvelope("task.dispatch", commandId = "cmd-1", taskId = "task-1", sentAt = "2026-11-05T09:30:00+08:00", payload = ProtocolCodec.json(payload)),
@@ -86,6 +87,18 @@ class ProtocolCodecTest {
         assertEquals("ASSET-A01", restored.asset.code)
         assertEquals("s1", restored.steps.single().id)
         assertEquals("10:00", restored.schedule!!.timeSlot)
+        assertEquals("王工", restored.schedule!!.engineer)
+
+        // Older dispatch files omit this optional field and must remain importable.
+        decoded.payload.getAsJsonObject("schedule").remove("engineer")
+        val legacy = ProtocolCodec.payload(decoded, TaskDispatchPayload::class.java) as TaskDispatchPayload
+        assertEquals(null, legacy.schedule!!.engineer)
+
+        for (invalid in listOf("42", "true", "[]", "{}", "null")) {
+            decoded.payload.getAsJsonObject("schedule").add("engineer", JsonParser.parseString(invalid))
+            val failure = runCatching { ProtocolCodec.payload(decoded, TaskDispatchPayload::class.java) }.exceptionOrNull()
+            assertTrue("Invalid engineer must be rejected: $invalid", failure?.message?.contains("schedule.engineer") == true)
+        }
     }
 
     @Test
@@ -679,7 +692,7 @@ class ProtocolCodecTest {
             InspectionAsset("a1", "A1", "设备 A1", "四号楼"),
             InspectionAssignee("u1", "张工"),
             listOf(first, second),
-            schedule = InspectionSchedule("2026-11-05", "上午", "常规班"),
+            schedule = InspectionSchedule("2026-11-05", "上午", "常规班", engineer = "王工"),
         )
         val photo = PhotoUploadPayload("p1", "s1", "p1.jpg", "image/jpeg", 100, 80)
         val report = InspectionReportBuilder.build(
@@ -696,6 +709,12 @@ class ProtocolCodecTest {
         assertEquals(listOf("s1", "s2"), report.steps.map { it.step.id })
         assertEquals("p1", report.steps.first().photos.single().photoId)
         assertTrue(InspectionReportCodec.encode(report).contains("\"taskId\":\"task-1\""))
+        assertEquals("王工", report.schedule!!.engineer)
+        val reportJson = JsonParser.parseString(InspectionReportCodec.encode(report)).asJsonObject
+        assertEquals("王工", reportJson.getAsJsonObject("schedule").get("engineer").asString)
+        val legacyReport = report.copy(schedule = report.schedule!!.copy(engineer = null))
+        val legacyJson = JsonParser.parseString(InspectionReportCodec.encode(legacyReport)).asJsonObject
+        assertTrue(!legacyJson.getAsJsonObject("schedule").has("engineer"))
     }
 
     @Test

@@ -95,7 +95,8 @@ function TaskManager({ state, task, selectedTemplate, onTemplate, busy, onEdit, 
   const [slot, setSlot] = useState('');
   const [shift, setShift] = useState<'白班' | '夜班'>('白班');
   const [engineer, setEngineer] = useState('');
-  const template = active ? task?.templateSnapshot ?? active.templateSnapshot : selectedTemplate;
+  // Step history belongs to the viewed task, even while preparing a different next task.
+  const template = task?.templateSnapshot ?? selectedTemplate;
   const dispatchTemplate = active?.templateSnapshot ?? selectedTemplate;
   const availableAssets = state.assets.filter(asset => dispatchTemplate.assetIds ? dispatchTemplate.assetIds.includes(asset.id) : asset.type === 'cabinet');
   const shownAssetId = active?.assetSnapshot.id ?? (availableAssets.some(item => item.id === assetId) ? assetId : availableAssets[0]?.id ?? '');

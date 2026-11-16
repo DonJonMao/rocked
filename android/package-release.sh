@@ -107,6 +107,8 @@ awk -v out_abs="$OUT_ABS" -v generated_at="$generated_at" '
 - `docs/local.properties.example`：不含真实凭证的配置模板
 - `docs/`：现场预检、安装、诊断、签名检查和 Smoke Test
 
+企业授权和报告地址在生成 APK 时写入；交付包不含源码，修改现场配置文件不会更新已有 APK。配置变更须在源码工程重新构建、打包并安装，详见 docs/FIELD_HANDOFF.md。安装脚本结束也不代表真实设备验收通过。
+
 安装前执行：
 
 ```bash

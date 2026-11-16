@@ -1,0 +1,57 @@
+> Task :phone-app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :phone-app:preBuild UP-TO-DATE
+> Task :phone-app:preDebugBuild UP-TO-DATE
+> Task :phone-app:generateDebugBuildConfig UP-TO-DATE
+> Task :protocol:preBuild UP-TO-DATE
+> Task :protocol:preDebugBuild UP-TO-DATE
+> Task :protocol:writeDebugAarMetadata UP-TO-DATE
+> Task :phone-app:checkDebugAarMetadata UP-TO-DATE
+> Task :phone-app:generateDebugResValues UP-TO-DATE
+> Task :protocol:generateDebugResValues UP-TO-DATE
+> Task :protocol:generateDebugResources UP-TO-DATE
+> Task :protocol:packageDebugResources UP-TO-DATE
+> Task :phone-app:mapDebugSourceSetPaths UP-TO-DATE
+> Task :phone-app:generateDebugResources UP-TO-DATE
+> Task :phone-app:mergeDebugResources UP-TO-DATE
+> Task :phone-app:packageDebugResources UP-TO-DATE
+> Task :phone-app:parseDebugLocalResources UP-TO-DATE
+> Task :phone-app:createDebugCompatibleScreenManifests UP-TO-DATE
+> Task :phone-app:extractDeepLinksDebug UP-TO-DATE
+> Task :protocol:extractDeepLinksDebug UP-TO-DATE
+> Task :protocol:processDebugManifest UP-TO-DATE
+> Task :phone-app:processDebugMainManifest UP-TO-DATE
+> Task :phone-app:processDebugManifest UP-TO-DATE
+> Task :phone-app:processDebugManifestForPackage UP-TO-DATE
+> Task :protocol:compileDebugLibraryResources UP-TO-DATE
+> Task :protocol:parseDebugLocalResources UP-TO-DATE
+> Task :protocol:generateDebugRFile UP-TO-DATE
+> Task :phone-app:processDebugResources UP-TO-DATE
+> Task :protocol:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :protocol:compileDebugKotlin UP-TO-DATE
+> Task :protocol:javaPreCompileDebug UP-TO-DATE
+> Task :protocol:compileDebugJavaWithJavac NO-SOURCE
+> Task :protocol:bundleLibCompileToJarDebug UP-TO-DATE
+> Task :phone-app:javaPreCompileDebug UP-TO-DATE
+> Task :phone-app:preDebugUnitTestBuild UP-TO-DATE
+> Task :phone-app:javaPreCompileDebugUnitTest UP-TO-DATE
+> Task :protocol:bundleLibRuntimeToJarDebug UP-TO-DATE
+> Task :protocol:processDebugJavaRes UP-TO-DATE
+> Task :phone-app:kaptGenerateStubsDebugKotlin
+> Task :phone-app:kaptDebugKotlin
+> Task :phone-app:compileDebugKotlin
+> Task :phone-app:compileDebugJavaWithJavac UP-TO-DATE
+> Task :phone-app:processDebugJavaRes UP-TO-DATE
+> Task :phone-app:bundleDebugClassesToCompileJar
+> Task :phone-app:bundleDebugClassesToRuntimeJar
+> Task :phone-app:kaptGenerateStubsDebugUnitTestKotlin
+> Task :phone-app:kaptDebugUnitTestKotlin
+
+> Task :phone-app:compileDebugUnitTestKotlin
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/test/java/com/inspection/demo/phone/DispatchRetryControllerTest.kt:140:26 Unnecessary non-null assertion (!!) on a non-null receiver of type DispatchRetryController.Task
+
+> Task :phone-app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :phone-app:processDebugUnitTestJavaRes UP-TO-DATE
+> Task :phone-app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 5s
+42 actionable tasks: 9 executed, 33 up-to-date

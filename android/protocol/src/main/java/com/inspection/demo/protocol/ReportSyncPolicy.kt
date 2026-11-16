@@ -6,6 +6,18 @@ import java.net.URL
 object ReportSyncPolicy {
     enum class Disposition { SUCCESS, RETRY, REJECT }
 
+    /**
+     * An empty due batch does not mean the durable queue has finished. Failed
+     * entries may still be in backoff, and a process restart can leave a recent
+     * sending entry waiting for its recovery timeout. Keep the worker scheduled
+     * until each entry is either accepted or permanently rejected.
+     */
+    fun requiresRetry(entries: List<InspectionSyncEntry>): Boolean = entries.any {
+        it.state == InspectionSyncEntry.STATE_PENDING ||
+            it.state == InspectionSyncEntry.STATE_FAILED ||
+            it.state == InspectionSyncEntry.STATE_SENDING
+    }
+
     fun endpointError(rawEndpoint: String): String? {
         val endpoint = rawEndpoint.trim()
         if (endpoint.isBlank()) return "报告上传地址为空"

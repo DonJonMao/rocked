@@ -33,7 +33,8 @@
                 "properties": {
                   "date": { "type": "string" },
                   "timeSlot": { "type": "string" },
-                  "shift": { "type": "string" }
+                  "shift": { "type": "string" },
+                  "engineer": { "type": "string", "description": "选填的值班工程师姓名，随任务快照和报告原样保留；不表示审核或电子签名。未填写时可省略。" }
                 }
               },
               "steps": {

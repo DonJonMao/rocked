@@ -1,0 +1,66 @@
+> Task :phone-app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :phone-app:preBuild UP-TO-DATE
+> Task :phone-app:preDebugBuild UP-TO-DATE
+> Task :phone-app:generateDebugBuildConfig
+> Task :protocol:preBuild UP-TO-DATE
+> Task :protocol:preDebugBuild UP-TO-DATE
+> Task :phone-app:generateDebugResValues
+> Task :protocol:generateDebugResValues
+> Task :protocol:writeDebugAarMetadata
+> Task :protocol:generateDebugResources
+> Task :phone-app:checkDebugAarMetadata
+> Task :protocol:packageDebugResources
+> Task :phone-app:mapDebugSourceSetPaths
+> Task :phone-app:generateDebugResources
+> Task :phone-app:packageDebugResources
+> Task :phone-app:createDebugCompatibleScreenManifests
+> Task :phone-app:extractDeepLinksDebug
+> Task :protocol:extractDeepLinksDebug
+> Task :protocol:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :protocol:compileDebugLibraryResources
+> Task :protocol:javaPreCompileDebug
+> Task :phone-app:preDebugUnitTestBuild UP-TO-DATE
+> Task :protocol:parseDebugLocalResources
+> Task :phone-app:javaPreCompileDebug
+> Task :phone-app:parseDebugLocalResources
+> Task :phone-app:javaPreCompileDebugUnitTest
+> Task :protocol:processDebugManifest
+> Task :protocol:generateDebugRFile
+> Task :phone-app:processDebugMainManifest
+> Task :phone-app:processDebugManifest
+> Task :phone-app:processDebugManifestForPackage
+> Task :phone-app:mergeDebugResources
+> Task :phone-app:processDebugResources
+> Task :protocol:compileDebugKotlin
+> Task :protocol:compileDebugJavaWithJavac NO-SOURCE
+> Task :protocol:bundleLibCompileToJarDebug
+> Task :protocol:bundleLibRuntimeToJarDebug
+> Task :protocol:processDebugJavaRes
+> Task :phone-app:kaptGenerateStubsDebugKotlin
+> Task :phone-app:kaptDebugKotlin
+
+> Task :phone-app:compileDebugKotlin
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:104:52 Parameter 'clientId' is never used
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:171:61 Elvis operator (?:) always returns the left operand of non-nullable type AbsMobileEngineService
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:177:20 Unnecessary safe call on a non-null receiver of type AbsMobileEngineService
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:219:45 Unnecessary safe call on a non-null receiver of type IFileOperate
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:220:47 Unnecessary safe call on a non-null receiver of type IFileOperate
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:231:59 Unnecessary safe call on a non-null receiver of type IFileOperate
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:232:61 Unnecessary safe call on a non-null receiver of type IFileOperate
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:714:45 Unnecessary safe call on a non-null receiver of type IFileOperate
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:715:47 Unnecessary safe call on a non-null receiver of type IFileOperate
+w: file:///Users/mao/projects/inspection-demo/android/phone-app/src/main/java/com/inspection/demo/phone/RokidPhoneTransport.kt:717:46 Unnecessary safe call on a non-null receiver of type AbsMobileEngineService
+
+> Task :phone-app:compileDebugJavaWithJavac
+> Task :phone-app:processDebugJavaRes
+> Task :phone-app:bundleDebugClassesToRuntimeJar
+> Task :phone-app:bundleDebugClassesToCompileJar
+> Task :phone-app:kaptGenerateStubsDebugUnitTestKotlin
+> Task :phone-app:kaptDebugUnitTestKotlin
+> Task :phone-app:compileDebugUnitTestKotlin
+> Task :phone-app:compileDebugUnitTestJavaWithJavac NO-SOURCE
+> Task :phone-app:processDebugUnitTestJavaRes
+> Task :phone-app:testDebugUnitTest
+
+BUILD SUCCESSFUL in 11s
+42 actionable tasks: 42 executed

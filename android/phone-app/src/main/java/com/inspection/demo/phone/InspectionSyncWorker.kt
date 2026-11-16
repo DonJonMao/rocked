@@ -3,6 +3,7 @@ package com.inspection.demo.phone
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.inspection.demo.protocol.ReportSyncPolicy
 
 /**
  * Uploads due report snapshots when an HTTPS endpoint is configured. The queue
@@ -19,7 +20,6 @@ class InspectionSyncWorker(
         val store = PhoneSyncStore(applicationContext)
         if (!store.recoverStaleSending()) return Result.retry()
         val dueEntries = store.due().take(MAX_BATCH_SIZE)
-        if (dueEntries.isEmpty()) return Result.success()
 
         for (entry in dueEntries) {
             if (!store.markSending(entry.reportId)) return Result.retry()
@@ -40,7 +40,10 @@ class InspectionSyncWorker(
                 }
             }
         }
-        return if (store.due().isNotEmpty()) Result.retry() else Result.success()
+        // A restart recovery or backoff can leave no entries due *now* while
+        // still requiring another wake-up. Ending unique work here would leave
+        // those reports stranded until the next user action or task completion.
+        return if (ReportSyncPolicy.requiresRetry(store.load())) Result.retry() else Result.success()
     }
 
     private companion object {

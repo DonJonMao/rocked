@@ -304,7 +304,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun receiveTask(envelope: ProtocolEnvelope) {
-        ackTimeoutHandler.removeCallbacks(ackTimeout)
         val identityErrors = TaskGuard.validateDispatchEnvelope(envelope)
         if (identityErrors.isNotEmpty()) {
             val reason = identityErrors.joinToString("；")
@@ -369,6 +368,13 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         }
+        // Rejected/duplicate dispatches must leave the current step's ACK
+        // timeout intact. Persist a replacement before changing any UI state.
+        if (!taskStore.save(envelope, 0, emptyMap(), null, emptyMap(), started = false, completed = false)) {
+            detail.text = "任务本地保存失败，未向手机确认；请重试"
+            return
+        }
+        ackTimeoutHandler.removeCallbacks(ackTimeout)
         currentTask = envelope
         currentStepIndex = 0
         taskStarted = false
@@ -381,11 +387,6 @@ class MainActivity : AppCompatActivity() {
         photoIdsByStep.clear()
         draftsByStep.clear()
         pendingPhotoSteps.clear()
-        if (!taskStore.save(envelope, currentStepIndex, photoIdsByStep, null, draftsByStep, started = false, completed = false)) {
-            detail.text = "任务本地保存失败，未向手机确认；请重试"
-            currentTask = null
-            return
-        }
         renderTask(envelope)
         transport.sendTaskAck(envelope.taskId.orEmpty())
     }

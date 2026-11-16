@@ -22,7 +22,10 @@ object InspectionSyncScheduler {
             .build()
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             UNIQUE_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
+            // Preserve a wake-up if a report arrives after the current worker's
+            // final queue read but before it finishes. A successor runs serially;
+            // cancelled or failed chains can start again without losing reports.
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
             request,
         )
     }

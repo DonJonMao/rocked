@@ -68,6 +68,17 @@ for (const template of templates) {
       for (const field of step.fields!) await expect(entry).toContainText(goodValue(field));
     }
     await page.reload();
+    const manager = page.getByRole('region', { name: '任务管理', exact: true });
+    await expect(manager.locator('.step-list > li')).toHaveCount(template.steps.length);
+    for (const step of template.steps) {
+      await expect(manager.getByRole('button', { name: `${step.title} 已完成，查看记录`, exact: true })).toBeEnabled();
+    }
+    const inspectedStep = template.steps[1];
+    await manager.getByRole('button', { name: `${inspectedStep.title} 已完成，查看记录`, exact: true }).click();
+    const detail = page.getByRole('dialog', { name: inspectedStep.title, exact: true });
+    await expect(detail).toContainText('已完成 · 只读');
+    for (const field of inspectedStep.fields ?? []) await expect(detail).toContainText(goodValue(field));
+    await detail.getByRole('button', { name: '关闭弹窗', exact: true }).click();
     await page.getByRole('button', { name: '查看巡检报告', exact: true }).click();
     await expect(page.getByTestId('inspection-report').locator('.reading-summary > div')).toHaveCount(fields.length);
     expect(errors).toEqual([]);

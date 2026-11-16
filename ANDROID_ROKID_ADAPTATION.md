@@ -2,9 +2,9 @@
 
 本文把现有 Web Demo 与 Rokid Android 端的边界固定下来，作为 Android 双端工程的技术基线。当前项目仍保留 React + TypeScript + Vite 的浏览器 Demo，同时已提供 `android/` 下的 Glass3 企业版手机端、眼镜端和协议模块；源码构建通过不等于已经连接真实眼镜。
 
-## 当前状态（2026-11-06）
+## 当前状态（2026-11-12）
 
-本机可交付的 Android 候选包已经形成：协议测试 **41/41**、手机端测试 **10/10**，双端 lint、Debug/Release 构建、现场脚本演练和四个 APK 的 SHA-256 校验均通过。手机清单已覆盖 Android 12/12L 的 Wi-Fi P2P 定位授权要求，候选现场文档也已去除开发机绝对路径。
+本机可交付的 Android 候选包已经形成：协议 Debug/Release 各 **45/45**、手机端各 **25/25**，双端 lint、Debug/Release 构建、现场脚本演练和四个 APK 的 SHA-256 校验均通过。本轮补齐报告原子保存、旧队列迁移、后台重试、历史任务完成恢复，以及值班工程师字段桥接；具体证据见 [本轮复核](artifacts/verification-20261112/session-resume-review.md)。手机清单已覆盖 Android 12/12L 的 Wi-Fi P2P 定位授权要求。
 
 目前还不能写成“Glass3 真机已验收”：真实手机与眼镜、企业 AK/SK、正式签名、蓝牙/P2P 实连、实体按键、相机回调、照片文件传输、断线恢复和正式报告服务仍需现场完成。
 
