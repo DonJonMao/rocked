@@ -44,7 +44,11 @@ class MainActivity : Activity() {
     private var visible = false
     private var closed = false
     private val events = ArrayDeque<() -> Unit>()
-    private val keys = TempleKeys({ if (screen.busy) null else screen.generation }) { screen.handle(it) }
+    // Only the currently displayed text editor can accept input while its own writes drain.
+    private var savingText = false
+    private val keys = TempleKeys({ if (screen.busy && !savingText) null else screen.generation }) {
+        screen.handle(it, savingText)
+    }
     private var permission: Pair<Int, Capture>? = null
     private var permissionCode = 100
     private var cameraRequest: Capture? = null
@@ -87,7 +91,7 @@ class MainActivity : Activity() {
         (::screen.isInitialized && keys.key(event)) || super.dispatchKeyEvent(event)
 
     @Deprecated("Also handle system back invoked without a KeyEvent")
-    override fun onBackPressed() { if (!screen.busy) screen.back() }
+    override fun onBackPressed() { if (!screen.busy || savingText) screen.back() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -169,9 +173,13 @@ class MainActivity : Activity() {
                 screen.busy = false
                 screen.status("")
                 result.fold(ok, failure)
-                while (!closed && !screen.busy && events.isNotEmpty()) events.removeFirst().invoke()
+                drainEvents()
             }
         }
+    }
+
+    private fun drainEvents() {
+        while (!closed && !screen.busy && events.isNotEmpty()) events.removeFirst().invoke()
     }
 
     private fun restore() {
@@ -181,7 +189,7 @@ class MainActivity : Activity() {
         io("读取中", {
             val c = Building4Catalog(assets.open("building4-catalog.json").bufferedReader())
             val jobs = store.load { failures++ }
-            Triple(c, jobs, jobs.firstOrNull { it.finished == null }?.let(store::damaged).orEmpty())
+            Triple(c, jobs, jobs.firstOrNull { it.active }?.let(store::damaged).orEmpty())
         }, {
             screen.show("记录或目录无法读取", "原文件已保留。请检查存储，联系管理员恢复备份，勿清除数据。",
                 listOf(Action("重新读取", ::restore), Action("退出", ::finish))) { finish() }
@@ -191,13 +199,13 @@ class MainActivity : Activity() {
             catalog = c
             damaged = invalid
             history.clear()
-            history.addAll(jobs.filter { it.finished != null })
-            job = jobs.firstOrNull { it.finished == null }
+            history.addAll(jobs.filterNot { it.active })
+            job = jobs.firstOrNull { it.active }
             val saved = job
             if (saved == null) home() else {
                 render()
                 if (unreadable > 0) screen.error("另有 ${unreadable} 份记录损坏，已保留，暂停新建")
-                if (invalid.isNotEmpty()) screen.error("照片缺失或损坏，当前项请重拍，历史请核对原件")
+                if (invalid.isNotEmpty()) warnDamage(saved)
                 if (!saved.local) {
                     receiving = true
                     connect()
@@ -211,13 +219,17 @@ class MainActivity : Activity() {
         val before = job
         io("正在保存…", { store.save(before, next) }, {
             if (failure != null) failure(it)
-            else if (it is IllegalArgumentException && it.message?.startsWith("第 ") == true) screen.error(it.message.orEmpty())
+            else if (it is EvidenceFailure && before != null) {
+                damaged = damaged + it.meta.photoId
+                render()
+                warnDamage(before)
+            }
             else screen.error("保存失败，请核对空间和照片后重试")
         }) { saved ->
             job = saved
             if (before == null) retryCount = 0
             screen.status("本机已保存")
-            if (saved.finished != null) {
+            if (!saved.active) {
                 history.add(0, saved)
                 main.removeCallbacks(timeout)
             }
@@ -226,7 +238,18 @@ class MainActivity : Activity() {
     }
 
     private fun home() {
-        if (job?.finished == null && job != null) { render(); return }
+        val active = job?.takeIf { it.active }
+        if (active != null) {
+            if (!active.paused || !active.local) { render(); return }
+            screen.progress("本机已暂停 · ${active.index}/${active.task.steps.size}")
+            screen.show("巡检工作台", "${active.task.asset.name}\n已保留当前任务，完成或中止后可再建单。", listOf(
+                Action("恢复当前任务") { render() },
+                Action("历史报告", ::reports),
+                Action("设备检查", ::device),
+                Action("保存退出", ::finish)
+            )) { render() }
+            return
+        }
         job = null
         receiving = false
         damaged = emptySet()
@@ -290,7 +313,28 @@ class MainActivity : Activity() {
         val people = catalog.listAssignees()
         val slots = catalog.listTimeSlots(template.id)
         val shifts = listOf("白班", "夜班")
-        fun show(focus: Int = 0) {
+        fun show(focus: Int = 0, confirm: Boolean = false) {
+            if (confirm && !runCatching { LocalDate.parse(date).year in 1..9999 }.getOrDefault(false)) {
+                show()
+                screen.error("请输入合法日期 yyyy-MM-dd", "日期")
+                return
+            }
+            if (confirm && time != null && shift != null && user != null) {
+                val task = catalog.loadTask(template.id, asset.id, id, checkNotNull(user),
+                    InspectionSchedule(date, checkNotNull(time), shift, engineer))
+                val proposed = Job(id, task, true)
+                val summary = "${asset.name} · ${asset.code}\n${asset.location}\n$date  $time  $shift\n执行人 ${task.assignee.name}"
+                screen.show("核对建单 · ${proposed.demo}", summary, buildList {
+                    add(Action("返回修改") { show() })
+                    add(Action("查看完整信息") { readPages(screen, "建单信息", details(proposed)) { show(confirm = true) } })
+                    if (catalog.supportsEngineer(template.id)) add(Action("值班工程师  ${engineer ?: "选填"}") {
+                        choose("值班工程师", "姓名不表示签字或审批", listOf("不填写") + people.map { it.name },
+                            { show(confirm = true) }) { engineer = people.getOrNull(it - 1)?.name; show(confirm = true) }
+                    })
+                    add(Action("创建并开始巡检") { persist(proposed) })
+                }) { show() }
+                return
+            }
             val actions = mutableListOf(
                 Action("日期  $date") {
                     TempleEditor(screen, "实际日历日期", "date", date, { value, again -> date = value; again() }) { show() }.open()
@@ -302,24 +346,19 @@ class MainActivity : Activity() {
                     choose("选择班次", date, shifts, { show(2) }) { shift = shifts[it]; show(3) }
                 },
                 Action("执行人  ${user?.name ?: "请选择"}") {
-                    choose("选择执行人", asset.name, people.map { it.name }, { show(3) }) { user = people[it]; show(4) }
+                    choose("选择执行人", asset.name, people.map { it.name }, { show(3) }) { user = people[it]; show(4, confirm = true) }
                 },
             )
             if (catalog.supportsEngineer(template.id)) actions += Action("值班工程师  ${engineer ?: "选填"}") {
                 choose("值班工程师", "仅记录姓名，不表示签字或审批", listOf("不填写") + people.map { it.name },
                     { show(4) }) { engineer = people.getOrNull(it - 1)?.name; show(5) }
             }
-            actions += Action("创建并开始巡检") {
+            actions += Action("核对建单") {
                 when {
-                    runCatching { LocalDate.parse(date).year in 1..9999 }.getOrDefault(false).not() -> screen.error("请输入合法日期 yyyy-MM-dd", "日期")
                     time == null -> screen.error("请选择时段", "时段")
                     shift == null -> screen.error("请选择班次", "班次")
                     user == null -> screen.error("请选择执行人", "执行人")
-                    else -> {
-                        val task = catalog.loadTask(template.id, asset.id, id, checkNotNull(user),
-                            InspectionSchedule(date, checkNotNull(time), shift, engineer))
-                        persist(Job(id, task, true))
-                    }
+                    else -> show(confirm = true)
                 }
             }
             screen.show("本机 · ${template.name}", "${asset.name}  ${asset.code}\n${asset.location}\n$date  ${time.orEmpty()} ${shift.orEmpty()}",
@@ -430,7 +469,7 @@ class MainActivity : Activity() {
             schedule?.let { "${it.date}  ${it.timeSlot}  ${it.shift.orEmpty()}" },
             schedule?.engineer?.let { "值班工程师 $it（非签字）" },
             template.source?.let { "${it.file} 第${it.page}页 ${it.section}" },
-            "${saved.mode} · ${saved.demo}", saved.id).joinToString("\n")
+            "${saved.mode} · ${saved.demo}", saved.id, saved.recheckOf?.let { "复检原单 $it" }).joinToString("\n")
     }
 
     private fun render(focus: Int = 0) {
@@ -470,7 +509,9 @@ class MainActivity : Activity() {
                             render()
                         }
                     }, Action("任务详情") { readPages(screen, "任务", details(saved)) { render() } },
-                        Action("保存退出", ::finish))) { finish() }
+                        Action("保存退出", ::finish)) + if (saved.canStop) listOf(
+                            Action("返回工作台", ::home), stopAction(saved) { render() }
+                        ) else emptyList()) { if (saved.local) home() else finish() }
             }
             else -> form(saved, focus)
         }
@@ -486,9 +527,77 @@ class MainActivity : Activity() {
     }
 
     private fun leave() {
-        screen.show("退出巡检", "当前步骤不会提交。未完成的拍摄会保留待处理标记。", listOf(
-            Action("返回当前项") { render() }, Action("保存并退出") { pause(true) }, Action("暂停巡检") { pause() }
-        )) { render() }
+        val saved = job ?: return
+        screen.show("退出巡检", "当前步骤不会提交。暂停可保留草稿及待处理标记。", buildList {
+            add(Action("返回当前项") { render() })
+            add(Action("保存并退出") { pause(true) })
+            add(Action("暂停巡检") { pause() })
+            if (saved.canStop) add(stopAction(saved, ::leave))
+        }) { render() }
+    }
+
+    private fun stopAction(saved: Job, back: () -> Unit): Action {
+        val cancel = saved.untouched
+        return Action(if (cancel) "取消本机任务" else "中止并保留记录") {
+            fun confirm(reason: String) {
+                screen.show(if (cancel) "确认取消本机任务？" else "确认中止？不可继续",
+                    "${saved.task.asset.name} · ${saved.index} 项已交\n$reason\n保留原记录和已保存照片，不生成完成报告。", listOf(
+                        Action("返回", back),
+                        Action(if (cancel) "确认取消" else "确认中止") {
+                            if (saved === job && saved.canStop) {
+                                stopCamera()
+                                persist(saved.stop(reason), ok = ::home)
+                            }
+                        }
+                    ), onBack = back)
+            }
+            if (cancel) confirm("取消建单") else {
+                val reasons = listOf("选错设备", "计划或人员有误", "现场条件不允许", "证据需重新采集")
+                choose("选择中止原因", "中止后仅可查阅。暂时离开请选择暂停。", reasons, back) { confirm(reasons[it]) }
+            }
+        }
+    }
+
+    private fun priorDamage(saved: Job) = damaged.filter { saved.photos[it]?.stepId in saved.previousIds }
+
+    private fun warnDamage(saved: Job) {
+        val key = priorDamage(saved).firstOrNull() ?: damaged.firstOrNull { it in saved.photos } ?: return
+        val meta = saved.photos.getValue(key)
+        val hint = when {
+            meta.stepId == saved.current?.id && saved.editable -> "请重拍或放弃"
+            saved.canStop -> "原项只读，请复检"
+            else -> "请核对原手机记录"
+        }
+        screen.error("${saved.photoLabel(meta)} 缺失或损坏。$hint")
+    }
+
+    // Close first. If the process dies before the second commit, history can start the recheck.
+    private fun startRecheck(prior: Job) {
+        if (job?.active == true) { screen.error("请先处理当前任务"); return }
+        job = null
+        damaged = emptySet()
+        persist(prior.recheck(), {
+            stoppedReport(prior)
+            screen.error("原单已保留，复检建单失败。请检查存储后重试")
+        })
+    }
+
+    private fun confirmRecheck(saved: Job, back: () -> Unit) {
+        screen.show("重新核验与采集", "${saved.task.asset.name}\n原单只读留档为待复查。复检从核验设备开始，所有读数和照片重新采集。", listOf(
+            Action("返回", back),
+            Action("确认转入复检") {
+                if (saved.stopped != null) startRecheck(saved)
+                else if (saved === job && saved.canStop) {
+                    stopCamera()
+                    io("复核照片…", { store.damaged(saved) }) { invalid ->
+                        damaged = invalid
+                        val ids = priorDamage(saved).toSet()
+                        if (ids.isEmpty()) { render(); screen.status("请重新核对记录"); return@io }
+                        persist(saved.stop("前序照片缺失或损坏", ids)) { startRecheck(checkNotNull(job)) }
+                    }
+                }
+            }
+        ), onBack = back)
     }
 
     private fun readingLabel(field: ReadingField): String = buildString {
@@ -503,11 +612,68 @@ class MainActivity : Activity() {
         if (!saved.editable || saved !== job) return
         persist(saved.copy(draft = value)) {
             ok()
-            if (!saved.local) link?.sendStepDraft(saved.id, StepDraftPayload(checkNotNull(saved.current).id,
-                saved.index + 1, value.result, value.readings, value.note, saved.currentPhotos.filter {
-                    it.photoId !in saved.sending && it.photoId !in saved.rejected
-                }.map { it.photoId }, value.assetCode, value.confirmed, value.faultTime))
+            sendDraft(checkNotNull(job))
         }
+    }
+
+    private fun sendDraft(saved: Job) {
+        val value = saved.draft
+        if (!saved.local) link?.sendStepDraft(saved.id, StepDraftPayload(checkNotNull(saved.current).id,
+            saved.index + 1, value.result, value.readings, value.note, saved.currentPhotos.filter {
+                it.photoId !in saved.sending && it.photoId !in saved.rejected
+            }.map { it.photoId }, value.assetCode, value.confirmed, value.faultTime))
+    }
+
+    // Update the editor immediately, but never leave it before all accepted characters are durable.
+    // Each write consumes the serial from the preceding disk operation, including across recreation.
+    private fun editText(saved: Job, index: Int, label: String, kind: String, initial: String,
+                         update: (Draft, String) -> Draft) {
+        var pending = 0
+        var leaving = false
+        var committed = saved // accessed only by the serial disk executor
+        var failed = false
+        TempleEditor(screen, label, kind, initial, { text, again ->
+            if (pending >= 256) {
+                screen.error("保存较慢，请稍候再输入此字符")
+            } else {
+                pending++
+                savingText = true
+                screen.busy = true
+                screen.status("正在保存…")
+                again()
+                disk.execute {
+                    if (!failed) {
+                        try {
+                            committed = store.save(committed, committed.copy(draft = update(committed.draft, text)))
+                        } catch (_: Exception) { failed = true }
+                    }
+                    val written = committed
+                    val error = failed
+                    main.post {
+                        if (closed) return@post
+                        job = written
+                        pending--
+                        if (pending == 0) {
+                            screen.busy = false
+                            savingText = false
+                            if (error || leaving) render(index)
+                            if (error) {
+                                screen.status("")
+                                screen.error("输入未全部保存，已恢复最后保存值，请核对并重试")
+                            } else {
+                                screen.status("本机已保存")
+                                sendDraft(written)
+                            }
+                            drainEvents()
+                        }
+                    }
+                }
+            }
+        }) {
+            leaving = true
+            savingText = false
+            if (pending == 0) render(index)
+        }.open()
     }
 
     private fun form(saved: Job, focus: Int) {
@@ -524,11 +690,7 @@ class MainActivity : Activity() {
         fun edit(label: String, kind: String, value: String?, update: (Draft, String) -> Draft) {
             val index = actions.size
             actions += Action("$label  ${value?.takeLast(15)?.ifBlank { null } ?: "未填"}") {
-                TempleEditor(screen, label, kind, value.orEmpty(), { text, again ->
-                    val bound = job
-                    if (bound != null && bound.id == saved.id && bound.index == saved.index)
-                        draft(bound, update(bound.draft, text), again)
-                }) { render(index) }.open()
+                if (saved === job) editText(saved, index, label, kind, value.orEmpty(), update)
             }
         }
         if (step.type == "asset_check") edit("现场资产码", "code", d.assetCode) { old, text ->
@@ -626,8 +788,12 @@ class MainActivity : Activity() {
         }
         actions += Action("任务与设备") { readPages(screen, "任务", details(saved)) { render() } }
         if (!saved.local) actions += Action("重连手机", ::connect)
+        if (saved.canStop && priorDamage(saved).isNotEmpty()) {
+            actions += Action("保留原单并复检") { confirmRecheck(saved) { render() } }
+        }
         actions += Action("暂停巡检") { pause() }
         screen.show("${saved.index + 1}  ${step.title}", intro.take(50), actions, focus, onBack = ::leave)
+        warnDamage(saved)
         if (saved.capture != null) screen.error(if (cameraRequest == null) "拍摄未完成，重拍或明确放弃" else "拍摄中，可放弃")
     }
 
@@ -656,7 +822,7 @@ class MainActivity : Activity() {
         val actions = buildList {
             add(Action("查看完整记录") { readPages(screen, "记录详情", detail) { records(saved, index, back) } })
             entry?.photoIds?.forEachIndexed { i, id ->
-                add(Action("查看照片 ${i + 1}") { showPhoto(saved.photos.getValue(id)) { records(saved, index, back) } })
+                add(Action("查看照片 ${i + 1}") { showPhoto(saved, saved.photos.getValue(id)) { records(saved, index, back) } })
             }
             if (index + 1 < saved.index) add(Action("下一项") { records(saved, index + 1, back) })
             if (index > 0) add(Action("上一项") { records(saved, index - 1, back) })
@@ -667,10 +833,45 @@ class MainActivity : Activity() {
     }
 
     private fun reports() {
-        if (history.isEmpty()) { screen.error("暂无已完成任务"); return }
-        choose("历史报告", "按完成时间排列 · 共 ${history.size} 份", history.map {
-            "${it.task.asset.name}  ${it.task.schedule?.date.orEmpty()} ${it.task.schedule?.timeSlot.orEmpty()}  ${it.id.takeLast(6)}"
-        }, ::home) { report(history[it], ::reports) }
+        if (history.isEmpty()) { screen.error("暂无历史记录"); return }
+        val completed = history.count { it.finished != null }
+        choose("历史报告", "已完成 $completed 份 · 其他记录 ${history.size - completed} 份", history.map {
+            "${it.statusName()} · ${it.task.asset.name}  ${it.task.schedule?.date.orEmpty()} ${it.task.schedule?.timeSlot.orEmpty()}  ${it.id.takeLast(6)}"
+        }, ::home) {
+            val prior = history[it]
+            if (prior.stopped != null) stoppedReport(prior) else report(prior, ::reports)
+        }
+    }
+
+    private fun Job.statusName() = when (stopped?.status) {
+        "review" -> "待复查"
+        "aborted" -> "中止"
+        "cancelled" -> "已取消"
+        else -> "已完成"
+    }
+
+    private fun stoppedReport(saved: Job) {
+        val stop = checkNotNull(saved.stopped)
+        val child = (history + listOfNotNull(job)).firstOrNull { it.recheckOf == saved.id }
+        val details = listOfNotNull(details(saved), stop.at, stop.reason,
+            child?.let { "关联复检 ${it.id}" },
+            *stop.damaged.map { saved.photoLabel(saved.photos.getValue(it)) + " 缺失或损坏" }.toTypedArray())
+        screen.show("${saved.statusName()} · 只读", "${saved.task.asset.name} · ${saved.index} 项已交\n${stop.reason}\n${stop.at}", buildList {
+            add(Action("查看中止信息") { readPages(screen, saved.statusName(), details.joinToString("\n")) { stoppedReport(saved) } })
+            if (saved.index > 0) add(Action("逐项查看") { records(saved) { stoppedReport(saved) } })
+            if (!saved.untouched) add(Action("查看未提交草稿") {
+                readPages(screen, "未提交", summary(saved, saved.candidate().copy(confirmed = saved.draft.confirmed, completedAt = null))) {
+                    stoppedReport(saved)
+                }
+            })
+            saved.currentPhotos.forEachIndexed { i, meta ->
+                add(Action("草稿照片 ${i + 1}") { showPhoto(saved, meta) { stoppedReport(saved) } })
+            }
+            if (stop.status == "review" && child == null && job?.active != true && unreadable == 0) {
+                add(Action("开始复检") { confirmRecheck(saved) { stoppedReport(saved) } })
+            }
+            add(Action("返回", ::reports))
+        }, onBack = ::reports)
     }
 
     private fun report(saved: Job, back: () -> Unit) {
@@ -726,7 +927,7 @@ class MainActivity : Activity() {
         fun start() {
             if (cameraRequest != request || !request.matches(job) || !visible) return
             val device = lens ?: GlassPhotoCapture(filesDir, camera ?: RokidCamera).also { lens = it }
-            device.take(request) { photo ->
+            device.takeDetailed(request) { photo, problem ->
                 event {
                     if (request != cameraRequest || !request.matches(job)) {
                         if (photo != null) disk.execute { store.photo(photo).delete() }
@@ -735,7 +936,7 @@ class MainActivity : Activity() {
                     cameraRequest = null
                     if (photo == null) {
                         render()
-                        screen.error("拍照超时或文件无效，请重拍或放弃")
+                        screen.error(problem?.message ?: "拍照失败，请重拍或放弃")
                     } else {
                         val saved = checkNotNull(job)
                         persist(saved.copy(capture = null, photos = saved.photos + (photo.photoId to photo),
@@ -759,11 +960,21 @@ class MainActivity : Activity() {
             }
             main.postDelayed({
                 if (!ready && cameraRequest == request) {
-                    stopCamera()
-                    render()
-                    screen.error("相机服务不可用，请检查企业系统或放弃")
+                    captureUnavailable(request, "相机服务不可用，请检查企业系统或放弃")
                 }
             }, 10_000)
+        }
+    }
+
+    private fun captureUnavailable(request: Capture, message: String) {
+        // Invalidate late service callbacks now, but never replace a busy text editor.
+        if (cameraRequest != request) return
+        stopCamera()
+        event {
+            if (request.matches(job)) {
+                render()
+                screen.error(message)
+            }
         }
     }
 
@@ -784,9 +995,7 @@ class MainActivity : Activity() {
         permission = null
         if (!request.matches(job) || request != cameraRequest) return
         if (granted && visible) beginCapture(request) else {
-            stopCamera()
-            render()
-            screen.error("相机未获授权，请重拍或放弃。必拍项仍需照片")
+            captureUnavailable(request, "相机未获授权，请重拍或放弃。必拍项仍需照片")
         }
     }
 
@@ -812,9 +1021,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showPhoto(meta: PhotoUploadPayload, back: () -> Unit) {
+    private fun showPhoto(saved: Job, meta: PhotoUploadPayload, back: () -> Unit) {
         io("核对照片…", { EvidenceArchive.preview(store.photo(meta), meta) }, {
-            screen.error("照片缺失或损坏，无法预览")
+            if (saved === job && saved.active) {
+                damaged = damaged + meta.photoId
+                if (saved.canStop && meta.stepId in saved.previousIds) {
+                    screen.show("前序照片无法核验", "本项已提交，不可替换。可保留原单并从设备核验开始复检。",
+                        listOf(Action("返回", back), Action("保留原单并复检") { confirmRecheck(saved, back) }),
+                        onBack = back)
+                }
+            }
+            screen.error("${saved.photoLabel(meta)} 缺失或损坏，无法预览")
         }) { bitmap ->
             screen.show("照片  ${meta.width} × ${meta.height}", "", listOf(Action("返回", back)), picture = bitmap, onBack = back)
         }
@@ -823,7 +1040,7 @@ class MainActivity : Activity() {
     private fun managePhoto(saved: Job, meta: PhotoUploadPayload) {
         val id = meta.photoId
         val choices = buildList {
-            add(Action("查看照片") { showPhoto(meta) { managePhoto(saved, meta) } })
+            add(Action("查看照片") { showPhoto(saved, meta) { managePhoto(saved, meta) } })
             if (id in saved.sending) add(Action("重发原图") { retryPhotos(saved, id); render() })
             if (saved.capture == null) add(Action("重拍替换") { discard(saved, id, true) })
             add(Action("放弃此照片") { discard(saved, id, false) })

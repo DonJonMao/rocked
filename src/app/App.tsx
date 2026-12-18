@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowRight, Camera, Check, CheckCheck, ChevronRight, CircleCheck, ClipboardCheck, Clock3, Download, FileText, Glasses, History, Image as ImageIcon, LayoutDashboard, ListChecks, MapPin, Pause, Play, Plus, Radio, RotateCcw, ScanLine, Send, Settings2, ShieldCheck, Trash2, TriangleAlert, UserRound, X } from 'lucide-react';
 import { useInspection } from './InspectionContext';
 import type { AppState, Command, Draft, EvidencePhoto, StepDefinition, Task, Template, InspectionSchedule } from '../domain/types';
@@ -11,7 +11,7 @@ import { CaptureDialog } from '../features/CaptureDialog';
 import { TemplateEditor } from '../features/TemplateEditor';
 import { Report } from '../features/Report';
 import { ReadingFields, ReadingSummary } from '../features/ReadingFields';
-import { allowedResults, isInactive, resultLabel } from '../domain/readings';
+import { allowedResults, allowsStepResult, isInactive, resultLabel } from '../domain/readings';
 
 const commandId = () => crypto.randomUUID();
 const statusLabels = { assigned: '已下发（演示）', running: '巡检中', paused: '已暂停', completed: '已完成' };
@@ -143,7 +143,15 @@ function GlassesPanel({ task, state, busy, execute, onRun, onCapture, onPhoto, o
   const stepId = step?.id;
   useEffect(() => { executionRef.current?.scrollTo({ top: 0 }); }, [stepId, task?.status]);
   useEffect(() => { if (validation || draftError) validationRef.current?.scrollIntoView({ block: 'nearest' }); }, [validation, draftError]);
-  useEffect(() => { const next = visibleDraft(task?.stepRecords.find(record => record.stepId === stepId)?.draft ?? {}); setDraft(next); draftRef.current = next; setValidation(''); setDraftError(''); }, [task?.id, stepId]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Reset before paint so a new step never displays the previous result. Same-step
+  // persistence updates must not overwrite a newer edit still queued for saving.
+  useLayoutEffect(() => {
+    const next = visibleDraft(record?.draft ?? {});
+    setDraft(next);
+    draftRef.current = next;
+    setValidation('');
+    setDraftError('');
+  }, [task?.id, stepId]); // eslint-disable-line react-hooks/exhaustive-deps
   function saveDraft(value: Draft) {
     if (!task || !step) return;
     const next = visibleDraft(value);
@@ -167,7 +175,7 @@ function GlassesPanel({ task, state, busy, execute, onRun, onCapture, onPhoto, o
   const progress = task ? stats(task) : null;
   const photos = state.photos.filter(photo => photo.taskId === task?.id && photo.stepId === step?.id);
   const checkReadings = task && step ? <>
-              <fieldset className="result-field"><legend>检查结果 <span>{step.requirements.resultRequired ? '必填' : '选填'}</span></legend><div className="result-options">{allowedResults(task.templateSnapshot).map(result => <label key={result} className={draft.result === result ? `selected ${result}` : ''}><input type="radio" name="result" checked={draft.result === result} onChange={() => saveDraft({ ...draft, result })}/>{resultLabel(result)}</label>)}</div></fieldset>
+              {allowsStepResult(step) && <fieldset className="result-field"><legend>检查结果 <span>{step.requirements.resultRequired ? '必填' : '选填'}</span></legend><div className="result-options">{allowedResults(task.templateSnapshot).map(result => <label key={result} className={draft.result === result ? `selected ${result}` : ''}><input type="radio" name="result" checked={draft.result === result} onChange={() => saveDraft({ ...draft, result })}/>{resultLabel(result)}</label>)}</div></fieldset>}
               <ReadingFields step={step} draft={draft} onChange={saveDraft}/>
               {task.templateSnapshot.source && draft.result === 'abnormal' && <label className="field note-field">故障发现时间（选填）<input type="time" value={draft.faultTime ?? ''} onChange={event => saveDraft({ ...draft, faultTime: event.target.value })}/></label>}
               <label className="field note-field">{draft.result === 'abnormal' ? '异常说明（必填）' : isInactive(draft.result) ? '状态原因（必填）' : '检查备注（选填）'}<textarea rows={2} value={draft.note ?? ''} placeholder={draft.result === 'abnormal' ? '请记录异常现象及需要关注的事项' : '补充现场情况'} onChange={event => saveDraft({ ...draft, note: event.target.value })} /></label>
@@ -182,7 +190,11 @@ function GlassesPanel({ task, state, busy, execute, onRun, onCapture, onPhoto, o
           <div className="execution-heading"><div className="screen-step-heading"><span className="screen-eyebrow">步骤 {task.templateSnapshot.steps.findIndex(item => item.id === step.id) + 1} / {task.templateSnapshot.steps.length}</span><span className="screen-step-type">{step.type === 'photo_check' ? '采集与检查' : step.type === 'asset_check' ? '设备确认' : '核对与提交'}</span></div><h3 className="current-step-title">{step.title}</h3><p className="instruction">{step.instruction}</p></div>
           <div className="execution-scroll" ref={executionRef}>{task.status === 'paused' ? <div className="paused-panel"><Pause size={33} /><h4>巡检已暂停</h4><p>当前步骤、草稿和 {photos.length} 张照片已保留。<br />继续后从这里恢复。</p>{draft.result && <span>已保存结果：{resultLabel(draft.result)}</span>}{draft.note && <p className="saved-note">{draft.note}</p>}<div className="photo-grid">{photos.map(photo => <Photo key={photo.id} photo={photo} onOpen={() => onPhoto(photo)} />)}</div></div> : <>
             {step.type === 'asset_check' && <div className="asset-verification"><label className="field">设备资产码<input value={draft.assetCode ?? ''} placeholder="请输入或模拟扫描资产码" onChange={event => saveDraft({ ...draft, assetCode: event.target.value })} /></label><button className="screen-secondary" onClick={() => saveDraft({ ...draft, assetCode: task.assetSnapshot.code })}><ScanLine size={17} />模拟扫描当前设备</button><label className="check-label"><input type="checkbox" checked={draft.confirmed ?? false} onChange={event => saveDraft({ ...draft, confirmed: event.target.checked })} />我已核对设备名称与位置</label><details className="demo-helper"><summary>演示辅助</summary><button onClick={() => saveDraft({ ...draft, assetCode: 'ASSET-WRONG' })}>填入错误资产码</button><small>扫码为模拟输入，未进行二维码解码。</small></details></div>}
-            {(step.type === 'photo_check' || step.requirements.minPhotos > 0 || step.requirements.resultRequired) && <>
+            {!allowsStepResult(step) && draft.result && <div className="demo-helper">
+              <p>本步未配置检查结果。旧版草稿选择了「{resultLabel(draft.result)}」{draft.faultTime && `（${draft.faultTime}）`}，清除结果和故障时间后仍会保留备注和照片。</p>
+              <button className="screen-secondary" onClick={() => saveDraft({ ...draft, result: undefined })}>清除旧版检查结果</button>
+            </div>}
+            {(allowsStepResult(step) || step.requirements.minPhotos > 0) && <>
               {task.templateSnapshot.source && checkReadings}
               <div className="photo-heading"><span><Camera size={15} />现场照片 <strong>{photos.length}</strong></span><span>{step.requirements.minPhotos ? `至少 ${step.requirements.minPhotos} 张` : '按需留证'}</span></div>
               <div className="photo-grid current-photos">{photos.map(photo => <div key={photo.id} className="evidence-tile"><Photo photo={photo} onOpen={() => onPhoto(photo)} /><button className="remove-photo" aria-label={`删除照片 ${photo.name}`} disabled={busy} onClick={() => void onRun(() => execute({ type: 'deletePhoto', taskId: task.id, expectedStepId: step.id, photoId: photo.id, commandId: commandId() }))}><Trash2 size={13} /></button></div>)}</div>

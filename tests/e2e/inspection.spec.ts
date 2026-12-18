@@ -618,3 +618,57 @@ test('原生双击不会越过连续无必填资料的检查项', async ({ page 
   expect(saved.tasks[0].stepRecords.filter(record => record.status === 'completed')).toHaveLength(2);
   expect(saved.events.filter(item => item.type === 'step_completed')).toHaveLength(2);
 });
+
+test('首末步骤只要求照片时可清理旧版草稿结果并保留备注和照片', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: '流程模板', exact: true }).click();
+  for (const index of [1, 5]) {
+    await page.getByLabel(`第 ${index} 步照片数量`, { exact: true }).fill('1');
+    await expect(page.getByLabel(`第 ${index} 步必填检查结果`, { exact: true })).not.toBeChecked();
+  }
+  await page.getByRole('button', { name: '保存模板', exact: true }).click();
+  await expect(page.getByText('模板已本地保存为 v2，只影响后续下发任务。', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '演示工作台', exact: true }).click();
+  await dispatch(page);
+  await page.getByRole('button', { name: '开始巡检', exact: true }).click();
+  await page.getByRole('button', { name: '模拟扫描当前设备', exact: true }).click();
+  await page.getByRole('checkbox', { name: '我已核对设备名称与位置' }).check();
+  await photo(page);
+  const [task] = (await db(page)).tasks;
+  task.stepRecords[0].draft = { ...task.stepRecords[0].draft, result: 'abnormal', note: '旧版备注' };
+  // The previous editor offered a result selector on photo-only asset and review steps.
+  await page.evaluate(async task => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('wearable-inspection-demo');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = database.transaction('tasks', 'readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      tx.objectStore('tasks').put(task);
+    });
+    database.close();
+  }, task);
+  await page.reload();
+  await expect(current(page)).toContainText('确认巡检设备');
+  expect(await current(page).getByRole('radio').count()).toBe(0);
+  await page.getByRole('button', { name: '完成本步', exact: true }).click();
+  await expect(current(page).getByRole('alert')).toContainText('本步未配置检查结果');
+  await current(page).getByRole('button', { name: '清除旧版检查结果' }).click();
+  await expect(current(page).getByLabel('检查备注（选填）')).toHaveValue('旧版备注');
+  await page.getByRole('button', { name: '完成本步', exact: true }).click();
+  for (let i = 0; i < 3; i++) await completePhotoStep(page);
+  await expect(current(page)).toContainText('提交巡检记录');
+  await expect(current(page).getByRole('radio')).toHaveCount(0);
+  await photo(page);
+  await finish(page);
+  const saved = await db(page);
+  expect(saved.tasks[0].status).toBe('completed');
+  expect(saved.tasks[0].stepRecords[0].draft.note).toBe('旧版备注');
+  for (const i of [0, 4]) {
+    expect(saved.tasks[0].stepRecords[i].draft.result).toBeUndefined();
+    expect(saved.tasks[0].stepRecords[i].photoIds).toHaveLength(1);
+  }
+});

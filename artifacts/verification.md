@@ -1,5 +1,9 @@
 # 实施与验证记录
 
+2026-12-18 的 0.2.1 验证结果、环境和复现命令见[执行计划](../EXECUTION_PLAN.md)。安装包、三端基准和未执行项见[Glass 3 验收记录](../android/GLASS3_ACCEPTANCE.md)。本轮开发、生产预览和隔离控制台截图在本机构建工作树的 `artifacts/screenshots/glass3-021/`。
+
+## 2026-10-28 历史记录
+
 核查时间：2026-10-28（Asia/Shanghai）。源码目录：`/Users/mao/projects/inspection-demo`。任务包原文件保留，新增应用、锁文件、素材、测试与验收产物。
 
 ## 最终实际执行结果

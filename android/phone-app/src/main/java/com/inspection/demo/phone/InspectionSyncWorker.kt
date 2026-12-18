@@ -38,8 +38,14 @@ class InspectionSyncWorker(
         }
     }
 
-    private suspend fun upload(endpoint: String, token: String): Result {
-        val store = PhoneSyncStore(applicationContext)
+    internal suspend fun upload(
+        endpoint: String,
+        token: String,
+        db: InspectionDatabase = InspectionDatabase.get(applicationContext),
+    ): Result {
+        // Scope recovery, selection, leases AND retry decisions. An old local-only
+        // backlog must never enter a network batch, even when it fills the first page.
+        val store = PhoneSyncStore(applicationContext, db, endpoint)
         if (!store.recoverStaleSending()) return Result.retry()
         val dueEntries = store.due().take(MAX_BATCH_SIZE)
 
@@ -80,8 +86,12 @@ class InspectionSyncWorker(
 internal object SyncSession {
     private var value: String? = null
     private var expires = 0L
+    private var generation = 0L
+
+    @Synchronized fun currentGeneration(): Long = generation
 
     @Synchronized fun update(input: String) {
+        generation++
         value = input.trim().takeIf { it.isNotEmpty() }
         expires = android.os.SystemClock.elapsedRealtime() + 8L * 60 * 60 * 1000
     }

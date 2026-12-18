@@ -11,7 +11,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** All readers and writers, including the final task transaction, share the same Room queue. */
-class PhoneSyncStore(context: Context, private val db: InspectionDatabase = InspectionDatabase.get(context)) {
+class PhoneSyncStore(
+    context: Context,
+    private val db: InspectionDatabase = InspectionDatabase.get(context),
+    // Without a destination this is the complete local archive, including unreleasable and old rows.
+    private val endpoint: String? = null,
+) {
     private val preferences = context.applicationContext.getSharedPreferences("phone_inspection_sync", Context.MODE_PRIVATE)
     private val dao = db.syncQueueDao()
 
@@ -24,11 +29,14 @@ class PhoneSyncStore(context: Context, private val db: InspectionDatabase = Insp
                 items.forEach {
                     check(it.reportId == it.taskId && it.reportJson.isNotBlank())
                     val previous = dao.find(it.reportId)
-                    if (previous == null) dao.insert(SyncQueueEntity.fromProtocol(it))
+                    // A preferences record predates authenticated provenance. Never grant
+                    // it upload rights, even if a future JSON adapter preserves extra fields.
+                    if (previous == null) dao.insert(SyncQueueEntity.fromProtocol(it.copy(serverBinding = null)))
                     else check(previous.reportJson == it.reportJson)
                 }
             }
-            action(dao.loadAll().map(SyncQueueEntity::toProtocol))
+            val entries = dao.loadAll().map(SyncQueueEntity::toProtocol)
+            action(if (endpoint == null) entries else entries.filter { ReportOrigin.matches(it, endpoint) })
         }
         if (legacy != null) preferences.edit().remove("entries").commit()
         result

@@ -44,7 +44,8 @@ class InspectionHttpsLoopbackTest {
             val report = InspectionReportBuilder.build(id, task.payload, steps.associateBy { it.expectedStepId },
                 mapOf(photo.photoId to photo), "2026-12-18T03:05:00+08:00")
             val snapshot = InspectionReportCodec.encode(report)
-            val entry = InspectionSyncEntry(id, id, snapshot, 1L)
+            val entry = InspectionSyncEntry(id, id, snapshot, 1L,
+                serverBinding = ReportOrigin.binding(checkNotNull(ReportOrigin.issuer(endpoint)), id, snapshot))
             val original = File(examples, photo.fileName).readBytes()
             localPhoto(directory, id, photo.photoId, photo.sha256!!, photo.mimeType).writeBytes(original)
             val acknowledged = AtomicBoolean()

@@ -132,8 +132,8 @@ internal class TempleScreen(context: Context) : LinearLayout(context) {
         }
     }
 
-    fun handle(code: Int) {
-        if (busy) return
+    fun handle(code: Int, allowEditorInput: Boolean = false) {
+        if (busy && !allowEditorInput) return
         when (code) {
             2 -> back()
             0 -> actions.getOrNull(pos)?.select?.invoke()

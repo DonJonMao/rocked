@@ -1,5 +1,8 @@
 package com.inspection.demo.phone
 
+import com.google.gson.Gson
+import com.inspection.demo.protocol.InspectionReport
+import com.inspection.demo.protocol.InspectionReportCodec
 import com.inspection.demo.protocol.InspectionSyncEntry
 import com.inspection.demo.protocol.ReportSyncPolicy
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +40,17 @@ internal object ReportUploadHttpClient {
         val parsedUrl = runCatching { URL(endpoint) }.getOrElse { error ->
             return@withContext ReportUploadResult.PermanentFailure(error.message ?: "报告上传地址无效")
         }
+        val permitted = if (enforceHttps) token.isNotBlank() && ReportOrigin.matches(entry, endpoint)
+            else ReportOrigin.testLoopback(parsedUrl)
+        if (!permitted) return@withContext ReportUploadResult.PermanentFailure("报告未获此服务的回传授权")
+        // Transform only the authenticated local snapshot. A stripped v1 body can
+        // never prove which service issued the task, even if taskId happens to match.
+        val wireJson = if (!enforceHttps) entry.reportJson else runCatching {
+            val snapshot = Gson().fromJson(entry.reportJson, InspectionReport::class.java)
+            require(snapshot.status == "completed" && snapshot.taskId == entry.taskId &&
+                snapshot.mode == "phone" && snapshot.recheckOf == null)
+            InspectionReportCodec.encodeForUpload(snapshot)
+        }.getOrElse { return@withContext ReportUploadResult.PermanentFailure("本地报告字段不完整") }
         runCatching {
             val connection = (parsedUrl.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -50,7 +64,7 @@ internal object ReportUploadHttpClient {
             }
             try {
                 connection.outputStream.use { output ->
-                    output.write(entry.reportJson.toByteArray(StandardCharsets.UTF_8))
+                    output.write(wireJson.toByteArray(StandardCharsets.UTF_8))
                 }
                 val status = connection.responseCode
                 // The endpoint contract is status-only. Never buffer, log or retain remote bodies.

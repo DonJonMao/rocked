@@ -34,6 +34,7 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         val completions: Map<String, StepCompletePayload>,
         val drafts: Map<String, StepDraftPayload>,
         val delivery: String,
+        val serverIssued: Boolean,
     )
 
     data class HistoryRecord(
@@ -57,14 +58,18 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         val drafts: Map<String, StepDraftPayload> = emptyMap(),
         val delivery: String? = null,
         val lastDraftAt: Long = 0L,
+        // Set only on first receipt from the authenticated task channel, outside the wire envelope.
+        val issuer: String? = null,
     ) {
         val id get() = checkNotNull(envelope.taskId)
         val task get() = ProtocolCodec.payload(envelope, TaskDispatchPayload::class.java) as TaskDispatchPayload
-        fun state() = State(id, task, completedStepIds, photoIds, photoMetadata, completions, drafts, delivery ?: "pending")
+        fun state() = State(id, task, completedStepIds, photoIds, photoMetadata, completions, drafts, delivery ?: "pending", issuer != null)
         fun report(time: Long) = InspectionReportBuilder.build(id, task, completions, photoMetadata, iso(time))
     }
 
-    private val prefs = context.applicationContext.getSharedPreferences("phone_inspection_task", Context.MODE_PRIVATE)
+    private val app = context.applicationContext
+    private val catalog by lazy { Building4Catalog(app) }
+    private val prefs = app.getSharedPreferences("phone_inspection_task", Context.MODE_PRIVATE)
     private val active = db.taskSnapshotDao()
     private val history = db.taskHistoryDao()
     private val queue = db.syncQueueDao()
@@ -82,6 +87,7 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
     private fun Snapshot.checked(expectedId: String): Snapshot {
         check(expectedId == id && TaskGuard.validateDispatchEnvelope(envelope).isEmpty())
         val task = task
+        if (issuer != null) check(task.demo != true && issuer.matches(Regex("[a-f0-9]{64}")))
         val ids = task.steps.map { it.id }
         check(ids.size >= 3 && ids.distinct().size == ids.size)
         check(task.steps.first().type == "asset_check" && task.steps.last().type == "review_submit")
@@ -120,7 +126,7 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
     }
 
     private fun legacy(): Snapshot? {
-        prefs.getString("state", null)?.let { return parse(it) }
+        prefs.getString("state", null)?.let { return parse(it).copy(issuer = null) }
         val envelope = prefs.getString("envelope", null) ?: run {
             check(prefs.all.isEmpty())
             return null
@@ -198,11 +204,23 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         snapshot.verifyPhotos(snapshot.completions.values.flatMap { it.photoIds })
         val report = InspectionReportCodec.encode(snapshot.report(now))
         check(report.toByteArray().size < MAX_ROW_BYTES)
-        val row = InspectionSyncEntry(snapshot.id, snapshot.id, report, now)
+        val row = InspectionSyncEntry(snapshot.id, snapshot.id, report, now,
+            serverBinding = snapshot.issuer?.let { ReportOrigin.binding(it, snapshot.id, report) })
         check(queue.insert(SyncQueueEntity.fromProtocol(row)) != -1L || migrating)
     }
 
-    suspend fun saveDispatch(taskId: String, payload: TaskDispatchPayload) = mutate { current ->
+    /** Local, shared and file-imported tasks cannot supply their own upload destination. */
+    suspend fun saveDispatch(taskId: String, payload: TaskDispatchPayload) =
+        save(taskId, payload, null)
+
+    /** Called only for the server preview after authenticating and checking the assignment. */
+    internal suspend fun saveServerDispatch(taskId: String, payload: TaskDispatchPayload, endpoint: String): CompletionResult {
+        val issuer = ReportOrigin.issuer(endpoint)
+        if (issuer == null || payload.demo == true) return CompletionResult(false, "无法确认服务器任务来源")
+        return save(taskId, payload, issuer)
+    }
+
+    private suspend fun save(taskId: String, payload: TaskDispatchPayload, issuer: String?) = mutate { current ->
         val envelope = ProtocolEnvelope(
             type = "task.dispatch", commandId = ProtocolCommandIds.dispatch(taskId), taskId = taskId,
             sentAt = iso(System.currentTimeMillis()), payload = ProtocolCodec.json(payload),
@@ -212,14 +230,21 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         val known = history.find(taskId)
         if (known != null) {
             val original = parse(known.stateJson, taskId)
+            if (issuer != null && issuer != original.issuer) {
+                return@mutate CompletionResult(false, "同编号任务来自其他来源，禁止更改原归档地址")
+            }
             if (original.task != payload) return@mutate CompletionResult(false, "同一任务编号对应的内容不一致")
             check(current?.id == taskId || known.status == "completed")
             return@mutate CompletionResult(true, readOnly = known.status == "completed", existing = true)
         }
+        if (issuer != null || payload.demo == false) {
+            val issues = catalog.validateImportedTask(payload)
+            if (issues.isNotEmpty()) return@mutate CompletionResult(false, issues.joinToString("；"))
+        }
         if (queue.find(taskId) != null) return@mutate CompletionResult(false, "已有同编号报告，无法重新派单")
         if (current != null && current.completedStepIds.size != current.task.steps.size)
             return@mutate CompletionResult(false, "已有未完成任务，请先恢复当前任务")
-        persist(Snapshot(envelope))
+        persist(Snapshot(envelope, issuer = issuer))
         CompletionResult(true)
     }
 
@@ -327,21 +352,25 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         }
     }
 
-    suspend fun report(taskId: String): InspectionReport? = withContext(Dispatchers.IO) {
+    internal data class ReportView(val report: InspectionReport, val serverIssued: Boolean, val demoFlag: Boolean?)
+
+    suspend fun report(taskId: String): InspectionReport? = reportView(taskId)?.report
+
+    internal suspend fun reportView(taskId: String): ReportView? = withContext(Dispatchers.IO) {
         db.withTransaction {
             val row = history.find(taskId) ?: return@withTransaction null
             val snapshot = parse(row.stateJson, row.taskId)
             val queued = queue.find(taskId)
-            if (queued != null && row.status == "completed") {
+            val report = if (queued != null && row.status == "completed") {
                 val json = JsonParser.parseString(queued.reportJson).asJsonObject
                 val frozen = gson.fromJson(json, InspectionReport::class.java)
                 check(frozen.taskId == taskId && frozen.steps.map { it.step } == snapshot.task.steps)
                 check(frozen.steps.all { it.completion == snapshot.completions[it.step.id] })
                 val rebuilt = snapshot.report(checkNotNull(row.completedAtEpochMs)).copy(generatedAt = frozen.generatedAt)
                 if (json.has("mode")) check(frozen == rebuilt)
-                return@withTransaction rebuilt
-            }
-            snapshot.report(row.completedAtEpochMs ?: System.currentTimeMillis())
+                rebuilt
+            } else snapshot.report(row.completedAtEpochMs ?: System.currentTimeMillis())
+            ReportView(report, snapshot.issuer != null, snapshot.task.demo)
         }
     }
 

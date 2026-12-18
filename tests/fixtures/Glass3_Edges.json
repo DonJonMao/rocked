@@ -1,0 +1,13 @@
+[
+  {"id":"X01","stepId":"chiller-03","value":"0x10","expected":false},
+  {"id":"X02","stepId":"chiller-03","value":"1_0","expected":false},
+  {"id":"X03","stepId":"chiller-03","value":"１２","expected":false},
+  {"id":"X04","stepId":"diesel-01","value":" 自动 ","expected":false},
+  {"id":"X05","stepId":"chiller-03","value":"12","faultTime":"03:12","expected":false},
+  {"id":"X06","stepId":"chiller-03","value":"12","extra":true,"expected":false},
+  {"id":"X07","stepId":"chiller-03","value":"1e2","expected":true},
+  {"id":"X08","stepId":"chiller-03","value":" +12.50 ","expected":true},
+  {"id":"X09","stepId":"chiller-03","value":"958","result":"abnormal","note":"冷凝压力达到上限","faultTime":"03:12","expected":true},
+  {"id":"X10","stepId":"chiller-03","value":"958","expected":false},
+  {"id":"X11","stepId":"diesel-01","value":"自动","expected":true}
+]

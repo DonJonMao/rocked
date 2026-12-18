@@ -9,6 +9,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 Id = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
 Text = Annotated[str, Field(min_length=1, max_length=500)]
 FLAGGED = {"abnormal", "shutdown", "standby", "not_applicable"}
+DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
+
+
+def allowed_results(category: str | None) -> set[str]:
+    results = {"normal", "abnormal"}
+    if category in {"电气", "暖通"}:
+        results.update({"standby", "shutdown"})
+    if category == "暖通":
+        results.add("not_applicable")
+    return results
 
 
 class Model(BaseModel):
@@ -109,7 +119,9 @@ class ReportStep(Model):
     photos: list[Photo] = Field(default_factory=list, max_length=30)
 
 
-class Report(Model):
+class ReportSnapshot(Model):
+    """Decode the v1 wire shape before looking up retries from earlier releases."""
+
     schemaVersion: Literal[1]
     taskId: Id
     generatedAt: datetime
@@ -123,10 +135,20 @@ class Report(Model):
     schedule: Schedule | None = None
     steps: list[ReportStep] = Field(min_length=3, max_length=200)
 
+
+class Report(ReportSnapshot):
     @model_validator(mode="after")
     def validate_evidence(self):
         if self.generatedAt.utcoffset() is None:
             raise ValueError("generatedAt 必须包含时区")
+        if self.template.assetIds and self.asset.id not in self.template.assetIds:
+            raise ValueError("巡检设备不属于所选模板")
+        if self.template.id in {"template-cabinet-inspection", "demo-cabinet"} and self.template.category is not None:
+            raise ValueError("机柜模板类别无效")
+        if self.template.source and self.template.category not in {"电气", "暖通"}:
+            raise ValueError("不支持的源表类别")
+        if self.schedule and self.template.timeSlots and self.schedule.timeSlot not in self.template.timeSlots:
+            raise ValueError("巡检时段不属于所选模板")
         ids = [s.step.id for s in self.steps]
         if len(ids) != len(set(ids)):
             raise ValueError("步骤编号重复")
@@ -135,6 +157,7 @@ class Report(Model):
         flagged = sum(s.completion.result in FLAGGED for s in self.steps)
         if self.completedStepCount != len(ids) or self.totalStepCount != len(ids) or self.flaggedStepCount != flagged:
             raise ValueError("汇总数量与实际步骤不一致")
+        allowed = allowed_results(self.template.category)
         all_photos = set()
         for index, item in enumerate(self.steps):
             step, done, photos = item.step, item.completion, item.photos
@@ -152,24 +175,33 @@ class Report(Model):
             all_photos.update(photo_ids)
             if len(photos) < step.requirements.minPhotos:
                 raise ValueError("步骤缺少所需照片")
+            if step.type != "photo_check" and not step.requirements.resultRequired and done.result is not None:
+                raise ValueError("本步未配置检查结果")
             if step.requirements.resultRequired and not done.result:
                 raise ValueError("缺少检查结果")
-            if step.requirements.abnormalNoteRequired and done.result in FLAGGED and not (done.note or "").strip():
+            if done.result is not None and done.result not in allowed:
+                raise ValueError("该模板不支持此检查状态")
+            if done.result in FLAGGED and not (done.note or "").strip():
                 raise ValueError("异常或停机状态缺少说明")
-            if done.faultTime and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", done.faultTime.strip()):
-                raise ValueError("故障时间应为 HH:mm")
+            if done.faultTime and (
+                done.result != "abnormal"
+                or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", done.faultTime)
+            ):
+                raise ValueError("仅异常项可填故障发现时间，格式应为 HH:mm")
             if set(done.readings) - {f.id for f in step.fields}:
                 raise ValueError("存在未定义的检查字段")
             if done.result in {"shutdown", "standby", "not_applicable"}:
                 continue
             for field in step.fields:
-                raw = done.readings.get(field.id, "").strip()
-                if not raw:
+                raw = done.readings.get(field.id, "")
+                if not raw.strip():
                     raise ValueError(f"缺少读数：{field.label}")
                 if field.kind == "select" and raw not in field.options:
                     raise ValueError(f"无效选项：{field.label}")
                 outside = field.expected is not None and raw != field.expected
                 if field.kind == "number":
+                    if not DECIMAL.fullmatch(raw.strip()):
+                        raise ValueError("读数必须为十进制数字")
                     value = float(raw)
                     if not math.isfinite(value):
                         raise ValueError("读数必须为有限数字")

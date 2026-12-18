@@ -34,7 +34,9 @@ class InspectionServerLiveTest {
             }
         }
         val report = InspectionReportBuilder.build(task.taskId, task.payload, completions, photos, reference.get("generatedAt").asString)
-        val entry = InspectionSyncEntry(task.taskId, task.taskId, InspectionReportCodec.encode(report), 1)
+        val json = InspectionReportCodec.encode(report)
+        val entry = InspectionSyncEntry(task.taskId, task.taskId, json, 1,
+            serverBinding = ReportOrigin.binding(checkNotNull(ReportOrigin.issuer(endpoint)), task.taskId, json))
         val result = InspectionServerClient.uploadBundle(endpoint, token, entry, directory)
         assertEquals(ReportUploadResult.Success, result)
         // A repeat after an uncertain response is safe all the way through finalization.

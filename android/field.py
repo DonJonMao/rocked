@@ -17,7 +17,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 BUNDLE = HERE.name == "docs"
 ROOT = HERE.parent if BUNDLE else HERE
-VERSION_CODE, VERSION = 2, "0.2.0"
+VERSION_CODE, VERSION = 3, "0.2.1"
 MIN_SDK = {"glass": 29, "phone": 24}
 
 
@@ -195,6 +195,18 @@ def private_dir(prefix, name):
     return target
 
 
+def bundle_hashes(root):
+    rows = []
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        if name == "SHA256SUMS" or path.name == ".DS_Store":
+            continue
+        require(not path.is_symlink(), "交付目录中禁止使用符号链接")
+        if path.is_file():
+            rows.append(f"{digest(path)}  {name}\n")
+    return "".join(rows)
+
+
 def package(artifacts, args):
     docs = ["field.py", "device-preflight.sh", "field-install.sh", "field-commission.sh",
             "field-diagnostics.sh", "release-check.sh", "FIELD_HANDOFF.md", "SMOKE_TEST.md", "glass-export.py"]
@@ -202,17 +214,15 @@ def package(artifacts, args):
     destination = private_dir(args.variant, args.out)
     (destination / "apk").mkdir()
     (destination / "docs").mkdir()
-    records, checksums = {}, []
+    records = {}
     for path, info in artifacts.values():
         target = destination / "apk" / path.name
         shutil.copyfile(path, target)
         require(digest(target) == info["sha256"], "复制期间 APK 已变化，停止打包")
         records[target.name] = info
-        checksums.append(f"{info['sha256']}  apk/{target.name}")
     for name in docs:
         shutil.copy(ROOT / name, destination / "docs" / name)
     (destination / "build.json").write_text(json.dumps(records, indent=2) + "\n")
-    (destination / "SHA256SUMS").write_text("\n".join(checksums) + "\n")
     launcher = destination / "install-mac.sh"
     launcher.write_text('#!/usr/bin/env bash\nset -euo pipefail\nexec "$(dirname "$0")/docs/field-install.sh" '
                         f'--variant {args.variant} "$@"\n')
@@ -221,7 +231,9 @@ def package(artifacts, args):
         f"# 巡检 {VERSION} {args.variant}\n\n"
         "仅限本地授权测试。先核对可信来源提供的 SHA-256、证书指纹和 docs/FIELD_HANDOFF.md。\n\n"
         "在此目录用 `./install-mac.sh --glass SERIAL` 只读预检。明确追加 `--install` 才安装。\n")
+    (destination / "SHA256SUMS").write_text(bundle_hashes(destination))
     print(destination)
+    return destination
 
 
 class Device:
@@ -366,6 +378,10 @@ def main():
             if value:
                 command.append(f"-P{key}={Path(value).resolve()}")
         run(*command, reason="Release 构建失败，请在本机检查配置", timeout=1800)
+    if BUNDLE:
+        manifest = ROOT / "SHA256SUMS"
+        require(not manifest.is_symlink() and manifest.read_text() == bundle_hashes(ROOT),
+                "交付文件摘要或清单不符，请重新解压到新目录")
     artifacts = {role: inspect_apk(role, args) for role in roles}
     if both:
         require(artifacts["glass"][1]["package"] != artifacts["phone"][1]["package"], "两个角色不能共用包名")

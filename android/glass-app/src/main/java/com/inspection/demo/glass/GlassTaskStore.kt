@@ -23,6 +23,12 @@ internal data class Draft(
     val faultTime: String? = null,
 )
 
+/** Absence retains the active/completed semantics of the 0.2.0 snapshot. */
+internal data class StopRecord(val status: String, val reason: String, val at: String, val damaged: Set<String>)
+
+internal class EvidenceFailure(val meta: PhotoUploadPayload, message: String, cause: Exception) :
+    IllegalArgumentException(message, cause)
+
 /** The outbox, draft, current index and final report share a single commit. */
 internal data class Job(
     val id: String,
@@ -43,15 +49,42 @@ internal data class Job(
     val report: InspectionReport? = null,
     val legacyCount: Int = 0,
     val serial: Long = 0,
+    val stopped: StopRecord? = null,
+    val recheckOf: String? = null,
 ) {
     val current get() = task.steps.getOrNull(index)
-    val editable get() = started && !paused && pending == null && current != null && finished == null
+    val active get() = finished == null && stopped == null
+    val editable get() = active && started && !paused && pending == null && current != null
+    val canStop get() = local && active && pending == null && !terminal && current != null
+    val untouched get() = index == 0 && draft == Draft() && photos.isEmpty() && capture == null
+    val archivedAt get() = finished ?: stopped?.at
     val previousIds get() = task.steps.take(index).map { it.id }.toSet()
     val currentPhotos get() = photos.values.filter { it.stepId == current?.id }
     val waitingTerminal get() = !local && current == null && finished == null
     val recovery get() = pending ?: if (waitingTerminal) records[task.steps.last().id] else null
     val mode get() = if (local) "本机" else "手机"
     val demo get() = if (task.demo == false) "现场" else "演示"
+
+    fun stop(reason: String, damaged: Set<String> = emptySet()): Job {
+        require(canStop && reason.isNotBlank())
+        val status = when {
+            damaged.isNotEmpty() -> "review"
+            untouched -> "cancelled"
+            else -> "aborted"
+        }
+        return copy(paused = false, capture = null, stopped = StopRecord(status, reason, now(), damaged))
+    }
+
+    fun recheck(newId: String = "glass-" + uuid()): Job {
+        require(local && stopped?.status == "review" && newId != id)
+        return Job(newId, task.copy(schedule = task.schedule?.copy(engineer = null)), local = true, recheckOf = id)
+    }
+
+    fun photoLabel(meta: PhotoUploadPayload): String {
+        val number = task.steps.indexOfFirst { it.id == meta.stepId } + 1
+        val ids = records[meta.stepId]?.photoIds ?: currentPhotos.map { it.photoId }
+        return "第 $number 项 · 照片 ${ids.indexOf(meta.photoId) + 1}"
+    }
 
     fun candidate(): StepCompletePayload {
         val step = checkNotNull(current)
@@ -97,7 +130,7 @@ internal data class Job(
     }
 
     fun preview(time: String = now()) = InspectionReportBuilder.build(id, task, records, photos, time,
-        if (local) "local" else "phone")
+        if (local) "local" else "phone").copy(recheckOf = recheckOf)
 
     private fun finish(): Job {
         val at = now()
@@ -112,6 +145,15 @@ internal data class Job(
 
     fun checkShape() {
         require(id.isNotBlank() && task.steps.size >= 3 && index in 0..task.steps.size && legacyCount in 0..index)
+        require(serial >= 0 && (recheckOf == null || (local && recheckOf.isNotBlank() && recheckOf != id)))
+        stopped?.let { stop ->
+            require(local && current != null && finished == null && report == null && capture == null && !paused)
+            require(stop.reason.isNotBlank() && stop.reason.length <= 256 && OffsetDateTime.parse(stop.at).year > 0)
+            require(stop.status in setOf("cancelled", "aborted", "review"))
+            require(stop.status != "cancelled" || untouched)
+            require((stop.status == "review") == stop.damaged.isNotEmpty())
+            require(stop.damaged.all { photos[it]?.stepId in previousIds })
+        }
         require(task.steps.map { it.id }.distinct().size == task.steps.size)
         require(!local || (legacyCount == 0 && !terminal && pending == null && sending.isEmpty() && rejected.isEmpty()))
         require(!paused || (started && pending == null && current != null))
@@ -189,7 +231,7 @@ internal class GlassTaskStore(context: Context) {
             val migrated = legacy()
             val saved = all.find { it.id == migrated.id }
             if (saved == null) {
-                require(all.none { it.finished == null })
+                require(all.none { it.active })
                 write(migrated)
                 all += migrated
             } else require(!saved.local && saved.task == migrated.task)
@@ -198,10 +240,10 @@ internal class GlassTaskStore(context: Context) {
                 outbox.edit().also { edit -> migrated.photos.keys.forEach { edit.remove("photo:$it") } }.commit()
             }
         } else require(old.all.isEmpty())
-        require(all.count { it.finished == null } <= 1)
+        require(all.count { it.active } <= 1)
         val keys = all.flatMap { it.photos.keys }
         require(keys.size == keys.distinct().size)
-        all.sortedByDescending { it.finished }
+        all.sortedByDescending { it.archivedAt }
     }
 
     fun damaged(job: Job): Set<String> = job.photos.filterValues { meta ->
@@ -211,21 +253,40 @@ internal class GlassTaskStore(context: Context) {
     fun save(before: Job?, proposed: Job): Job = synchronized(lock) {
         val file = path(proposed.id)
         if (before == null) {
-            require(load().none { it.finished == null || it.id == proposed.id })
+            val jobs = load()
+            require(jobs.none { it.active || it.id == proposed.id || it.photos.keys.any(proposed.photos::containsKey) })
+            require(proposed.stopped == null)
+            proposed.recheckOf?.let { source ->
+                val prior = jobs.single { it.id == source }
+                require(proposed == prior.recheck(proposed.id) && jobs.none { it.recheckOf == source })
+            }
             require(!file.exists() && TaskGuard.validateDispatch(proposed.task).isEmpty())
         } else {
             require(before.id == proposed.id && before.task == proposed.task && before.local == proposed.local &&
-                before.finished == null && proposed.serial == before.serial && before.serial == read(file).serial) { "任务已变更，请重新打开" }
+                before.active && before.recheckOf == proposed.recheckOf && proposed.serial == before.serial && before == read(file)) { "任务已变更，请重新打开" }
+        }
+        if (before != null) {
+            // The archive transition can close the capture request but cannot edit any evidence.
+            proposed.stopped?.let { stop ->
+                require(before.canStop && proposed == before.copy(paused = false, capture = null, stopped = stop))
+                require((stop.status == "cancelled") == before.untouched)
+                if (stop.status == "review") require(stop.damaged == damaged(before).filterTo(mutableSetOf()) {
+                    before.photos.getValue(it).stepId in before.previousIds
+                })
+            }
+            require(before.records.all { (key, record) -> proposed.records[key] == record })
+            require(before.photos.values.filter { it.stepId in before.previousIds }.all { proposed.photos[it.photoId] == it })
         }
         if (before != null && (before.index != proposed.index || proposed.finished != null ||
                 before.pending != proposed.pending && proposed.pending != null)) {
-            val evidence = if (proposed.finished != null) proposed.photos.values else before.currentPhotos
+            // The phone can archive immediately on final dispatch. Verify before locking its outbox.
+            val finalDispatch = proposed.pending != null && before.index == before.task.steps.lastIndex
+            val evidence = if (proposed.finished != null || finalDispatch) proposed.photos.values else before.currentPhotos
             evidence.forEach { meta ->
                 try {
                     EvidenceArchive.verify(photo(meta), meta)
                 } catch (cause: Exception) {
-                    val number = proposed.task.steps.indexOfFirst { it.id == meta.stepId } + 1
-                    throw IllegalArgumentException("第 ${number} 项照片损坏或缺失，无法提交", cause)
+                    throw EvidenceFailure(meta, "${before.photoLabel(meta)} 缺失或损坏，无法提交", cause)
                 }
             }
         }
@@ -235,8 +296,11 @@ internal class GlassTaskStore(context: Context) {
         // Only discard the original request's unlinked file on an explicit cancel/retry.
         val prior = before?.capture
         if (prior != null && prior != next.capture && "photo-$prior" !in next.photos) {
-            File(app.filesDir, "staging/photo-$prior.jpg").delete()
-            if (loadUnreferenced("photo-$prior")) File(app.filesDir, "photos/photo-$prior.jpg").delete()
+            // Cleanup failure cannot turn an already committed transition into an apparent failure.
+            runCatching {
+                File(app.filesDir, "staging/photo-$prior.jpg").delete()
+                if (loadUnreferenced("photo-$prior")) File(app.filesDir, "photos/photo-$prior.jpg").delete()
+            }
         }
         next
     }

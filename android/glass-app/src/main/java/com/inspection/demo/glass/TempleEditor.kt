@@ -18,25 +18,35 @@ internal class TempleEditor(
     private val phrases = listOf("超出标准", "现场已复核", "设备停机", "备用设备", "不涉及", "自动", "手动", "送风", "制冷", "自定义模式")
 
     fun open(focus: Int = 0) {
-        val items = mutableListOf(Action("确认输入", done), Action("退格") { change(text.dropLast(1), 1) })
-        val chars = when (kind) {
-            "time" -> "$digits:"
-            "date" -> "$digits-"
-            "number" -> "$digits.-+"
-            else -> "$digits-"
+        val items = mutableListOf(Action("确认输入", done))
+        fun addChars(chars: String) {
+            chars.forEach { c ->
+                val index = items.size
+                items += Action(c.toString()) { change(text + c, index) }
+            }
         }
-        chars.forEach { c ->
+        fun addGroup(title: String, group: String) {
             val index = items.size
-            items += Action(c.toString()) { change(text + c, index) }
+            items += Action(title) { pick(group.map { it.toString() }, index) }
+        }
+        // Put uppercase groups and direct number keys on opposite sides of the starting focus.
+        // Never derive offered characters or focus from the assigned asset.
+        if (kind == "code") alphabet.chunked(6).forEach { addGroup("大写 $it", it) }
+        val backspace = items.size
+        items += Action("退格") { change(text.dropLast(1), backspace) }
+        if (kind != "code") addChars(when (kind) {
+            "time" -> "$digits:"
+            "number" -> "$digits.-+eE"
+            else -> "$digits-"
+        })
+        if (kind == "number") {
+            val space = items.size
+            items += Action("空格") { change(text + " ", space) }
         }
         if (kind == "text" || kind == "code") {
-            listOf(alphabet, alphabet.lowercase(), punctuation).forEach { group ->
-                val index = items.size
-                items += Action(if (group == punctuation) "符号 / 空格" else group.take(3) + " 字母") {
-                    val labels = group.map { it.toString() }
-                    pick(labels, index)
-                }
-            }
+            addGroup("ABC 字母", alphabet)
+            addGroup("abc 字母", alphabet.lowercase())
+            addGroup("符号 / 空格", punctuation)
         }
         if (kind == "text") {
             val index = items.size
@@ -47,8 +57,11 @@ internal class TempleEditor(
             items += Action("中文 · 按拼音首字母") { chinese(index) }
         }
         items += Action("清空输入") { change("", 0) }
-        if (text.length > 28) items += Action("查看全文") { readPages(screen, label, text) { open() } }
-        screen.show("输入 · $label", "当前  ${text.takeLast(32).ifEmpty { "未填写" }}", items, focus, onBack = done)
+        // Keep the same indices for long codes when typing across the preview threshold.
+        if (kind == "code" || text.length > 28) items += Action("查看全文") { readPages(screen, label, text) { open() } }
+        if (kind == "code") addChars(digits.reversed() + "-")
+        val hint = if (kind == "code") "\n从确认输入前滑选大写，后滑选 - 和数字" else ""
+        screen.show("输入 · $label", "当前  ${text.takeLast(32).ifEmpty { "未填写" }}$hint", items, focus, onBack = done)
     }
 
     private fun pick(options: List<String>, index: Int, parent: () -> Unit = { open(index) }) {

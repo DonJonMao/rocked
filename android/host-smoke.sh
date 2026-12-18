@@ -53,6 +53,8 @@ for module in ("protocol", "phone-app", "glass-app"):
 PY
 echo "== Single-task evidence archive and simulated USB retrieval =="
 python3 export-smoke.py -v
+python3 -B bundle-smoke.py -v
+python3 -B catalog-smoke.py -v
 echo "== Release inspection. Unsigned builds cannot be installed or copied. =="
 ./release-check.sh --allow-unsigned
 echo "== Offline routing and signature checks =="

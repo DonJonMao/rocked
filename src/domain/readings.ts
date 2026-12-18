@@ -3,6 +3,7 @@ import type { CheckResult, Draft, ReadingField, StepDefinition, Template } from 
 export const resultLabels: Record<CheckResult, string> = { normal: '正常', abnormal: '异常', shutdown: '关机', standby: '待机', not_applicable: '不涉及' };
 export const resultLabel = (value?: CheckResult) => value ? resultLabels[value] : '已核对确认';
 export const isInactive = (result?: CheckResult) => result === 'shutdown' || result === 'standby' || result === 'not_applicable';
+export const allowsStepResult = (step: StepDefinition) => step.type === 'photo_check' || step.requirements.resultRequired;
 export function allowedResults(template: Template): CheckResult[] {
   return template.category === '暖通' ? ['normal', 'abnormal', 'shutdown', 'standby', 'not_applicable'] : template.category === '电气' ? ['normal', 'abnormal', 'shutdown', 'standby'] : ['normal', 'abnormal'];
 }
@@ -13,10 +14,11 @@ export function fieldStandard(field: ReadingField): string {
   if (field.max !== undefined) parts.push(`${field.maxExclusive ? '<' : '≤'} ${field.max}`);
   return parts.length ? `${parts.join(' 且 ')} ${field.unit ?? ''}`.trim() : '原表未给定数值阈值，人工确认';
 }
+const decimal = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?$/;
 export function readingIssue(field: ReadingField, raw?: string): string | undefined {
   if (!raw?.trim()) return `请填写${field.label}`;
   if (field.kind === 'select' && !field.options?.includes(raw)) return `${field.label}选项无效`;
-  if (field.kind === 'number' && !Number.isFinite(Number(raw))) return `${field.label}必须为有效数字`;
+  if (field.kind === 'number' && (!decimal.test(raw.trim()) || !Number.isFinite(Number(raw)))) return `${field.label}必须为有效数字`;
   return undefined;
 }
 export function outOfRange(field: ReadingField, raw?: string): boolean {

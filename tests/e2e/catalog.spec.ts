@@ -190,3 +190,50 @@ test('切换结果清除隐藏故障时间，下一派单模板不覆盖已完�
   await expect(page.locator('.step-list')).toContainText(template.steps[1].title);
   await expect(page.getByLabel('值班工程师', { exact: true })).toHaveValue('');
 });
+
+test('冷机十进制原值写入和非法数字阻断', async ({ page }) => {
+  const template = templates.find(t => t.id === 'chiller')!;
+  await choose(page, template);
+  await start(page);
+  const done = page.getByRole('button', { name: '完成本步', exact: true });
+  const current = page.getByTestId('current-step');
+  // Record the first DOM state, before a deferred reset could hide a stale result.
+  await current.evaluate((panel, title) => {
+    const observer = new MutationObserver(() => {
+      if (panel.querySelector('h3')?.textContent !== title) return;
+      observer.disconnect();
+      panel.setAttribute('data-first-result', panel.querySelector('input[name=result]:checked') ? 'carried' : 'clear');
+    });
+    observer.observe(panel, { childList: true, characterData: true, subtree: true });
+  }, template.steps[3].title);
+  for (const step of template.steps.slice(1, 3)) {
+    await fill(page, step);
+    await done.click();
+  }
+  await expect(current.getByRole('heading', { name: template.steps[3].title, exact: true })).toBeVisible();
+  expect(await current.getAttribute('data-first-result')).toBe('clear');
+  const pressure = current.getByLabel('冷凝压力', { exact: true });
+  const normal = current.getByRole('radio', { name: '正常', exact: true });
+  await expect(normal).not.toBeChecked();
+  await normal.check();
+  await expect(normal).toBeChecked();
+  for (const value of ['0x10', '1_0', '１２']) {
+    await pressure.fill(value);
+    await done.click();
+    await expect(current.getByRole('alert')).toContainText('有效数字');
+    await expect(pressure).toHaveValue(value);
+  }
+  const raw = ' +12.50 ';
+  await pressure.fill(raw);
+  await page.getByRole('button', { name: '暂停巡检', exact: true }).click();
+  await expect(page.getByRole('button', { name: '继续巡检', exact: true })).toBeVisible();
+  await page.reload();
+  await page.getByRole('button', { name: '继续巡检', exact: true }).click();
+  await expect(pressure).toHaveValue(raw);
+  await expect(normal).toBeChecked();
+  await done.click();
+  await expect(current).toContainText(template.steps[4].title);
+  await page.reload();
+  await page.getByRole('button', { name: /冷机 · 冷凝压力 已完成，查看记录/ }).click();
+  expect(await page.getByRole('dialog').locator('.reading-summary span').textContent()).toBe(raw + ' kPa');
+});

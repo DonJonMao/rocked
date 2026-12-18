@@ -264,7 +264,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun previewTask(item: ImportedTaskDispatch, server: Boolean, resend: Boolean = false) {
+    private fun previewTask(item: ImportedTaskDispatch, server: Boolean, resend: Boolean = false, serverIssued: Boolean = false) {
+        val session = if (server) SyncSession.currentGeneration() else null
         val payload = item.payload
         val errors = if (resend || !::catalog.isInitialized) TaskGuard.validateDispatch(payload)
             else catalog.validateImportedTask(payload)
@@ -280,7 +281,12 @@ class MainActivity : AppCompatActivity() {
         val owner = ++previewEpoch
         val target = transport.selectedTarget?.takeIf { transport.canSend() }
         val details = buildString {
-            appendLine(if (payload.demo != false) "演示任务" else "现场任务")
+            appendLine(when (payload.demo) {
+                true -> "演示任务"
+                false -> "现场台账任务"
+                null -> "v1 任务 · 无现场标记"
+            })
+            appendLine(if (server || serverIssued) "仅回传原派单服务" else "仅手机归档，不上传服务器")
             appendLine("${payload.template.name} · ${payload.steps.size} 步")
             appendLine("${payload.asset.name} · ${payload.asset.code} · ${payload.asset.location}")
             appendLine("执行人 ${payload.assignee.name}")
@@ -290,13 +296,19 @@ class MainActivity : AppCompatActivity() {
         }
         preview = AlertDialog.Builder(this).setTitle(if (resend) "核对重发任务" else "确认任务与目标")
             .setMessage(details).setPositiveButton(if (target == null) "保存待发送" else "确认发送") { _, _ ->
-                if (owner == previewEpoch) commit(item, target, server, resend)
+                if (owner == previewEpoch) commit(item, target, session, resend)
             }.setNegativeButton("取消", null).show()
     }
 
-    private fun commit(item: ImportedTaskDispatch, target: String?, server: Boolean, resend: Boolean) = action {
+    private fun commit(item: ImportedTaskDispatch, target: String?, session: Long?, resend: Boolean) = action {
         val id = item.taskId
-        val saved = taskStore.saveDispatch(id, item.payload)
+        val saved = if (session == null) taskStore.saveDispatch(id, item.payload) else {
+            if (SyncSession.token() == null || session != SyncSession.currentGeneration()) {
+                status.text = "会话已变化，请重新领取任务"
+                return@action
+            }
+            taskStore.saveServerDispatch(id, item.payload, BuildConfig.REPORT_SYNC_URL)
+        }
         if (!saved.accepted) {
             status.text = "未派单，${saved.reason}"
             return@action
@@ -316,8 +328,8 @@ class MainActivity : AppCompatActivity() {
             dispatchTarget = target
             retry.start()
         } else status.text = "手机已保存，待发送。连接目标眼镜后请重发"
-        if (server) {
-            val token = SyncSession.token()
+        if (session != null) {
+            val token = SyncSession.token().takeIf { session == SyncSession.currentGeneration() }
             if (token == null || InspectionServerClient.acknowledgeTask(BuildConfig.REPORT_SYNC_URL, token, id) !is ReportUploadResult.Success)
                 status.append("。服务器领取确认暂未送达，可重新领取")
         }
@@ -328,7 +340,7 @@ class MainActivity : AppCompatActivity() {
         when {
             current == null -> status.text = "手机暂无任务"
             current.completedStepIds.size == current.payload.steps.size -> showReport(current.taskId)
-            else -> previewTask(ImportedTaskDispatch(current.taskId, current.payload), false, resend = true)
+            else -> previewTask(ImportedTaskDispatch(current.taskId, current.payload), false, resend = true, serverIssued = current.serverIssued)
         }
     }
 
@@ -420,10 +432,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showReport(id: String) = action {
-        val report = taskStore.report(id) ?: return@action
+        val record = taskStore.reportView(id) ?: return@action
+        val report = record.report
         val complete = report.status == "completed"
         val details = buildString {
-            appendLine(if (report.demo) "演示巡检" else "现场巡检")
+            appendLine(when (record.demoFlag) {
+                true -> "演示巡检"
+                false -> "现场台账任务"
+                null -> "v1 任务 · 无现场标记"
+            })
+            appendLine(if (record.serverIssued) "服务器领取 · 只回传原服务" else "本机或旧来源 · 不自动上传")
             appendLine("${report.asset.name} · ${report.asset.code} · ${report.assignee.name}")
             appendLine(report.generatedAt)
             appendLine("关注 ${report.flaggedStepCount} · 异常 ${report.abnormalStepCount} · 关机 ${report.shutdownStepCount}")
@@ -503,6 +521,7 @@ class MainActivity : AppCompatActivity() {
             status.text = "请先输入本次会话凭证"
             return@action
         }
+        val session = SyncSession.currentGeneration()
         val result = InspectionServerClient.nextTask(BuildConfig.REPORT_SYNC_URL, token)
         val raw = result.getOrNull()
         if (raw == null) {
@@ -510,12 +529,29 @@ class MainActivity : AppCompatActivity() {
             return@action
         }
         val item = withContext(Dispatchers.IO) { TaskDispatchFileParser.parse(raw) }
-        item.onSuccess { previewTask(it, true) }.onFailure { status.text = "服务器任务格式无效" }
+        if (SyncSession.token() != token || session != SyncSession.currentGeneration()) {
+            status.text = "会话已变化，请重新领取任务"
+            return@action
+        }
+        item.onSuccess {
+            when {
+                !::catalog.isInitialized -> status.text = "请在台账加载后重新领取"
+                it.payload.demo == true -> status.text = "服务器返回演示任务，已阻止自动归档"
+                else -> {
+                    // v1 servers omit demo. Mark a field task only when the private
+                    // catalog independently confirms its complete assignment.
+                    val site = it.payload.copy(demo = false)
+                    val assignment = if (it.payload.demo == null && catalog.matchesSiteTask(site))
+                        it.copy(payload = site) else it
+                    previewTask(assignment, true)
+                }
+            }
+        }.onFailure { status.text = "服务器任务格式无效" }
     }
 
     private fun retryUpload(rejected: Boolean) = action {
         if (SyncSession.token() == null) status.text = "请先输入本次会话凭证"
-        else if (syncStore.retryUnfinished(rejected)) {
+        else if (PhoneSyncStore(this@MainActivity, endpoint = BuildConfig.REPORT_SYNC_URL).retryUnfinished(rejected)) {
             InspectionSyncScheduler.enqueue(this@MainActivity)
             status.text = "已请求后台重试，请查看报告同步状态"
         } else status.text = "队列变更未保存，请重试"
@@ -528,11 +564,21 @@ class MainActivity : AppCompatActivity() {
             return@action
         }
         val labels = mapOf("pending" to "待发送", "sending" to "发送中", "failed" to "可重试",
-            "rejected" to "永久拒绝", "succeeded" to "服务器已接收")
-        val summary = labels.entries.joinToString(" · ") { (key, label) -> "$label ${rows.count { it.state == key }}" }
+            "rejected" to "永久拒绝", "succeeded" to "服务器已接收", "local" to "仅本地保存",
+            "other" to "原服务不匹配或记录异常")
+        val states = rows.map { entry ->
+            val key = when {
+                entry.state == InspectionSyncEntry.STATE_SUCCEEDED -> entry.state
+                entry.serverBinding == null -> "local"
+                !ReportOrigin.matches(entry, BuildConfig.REPORT_SYNC_URL) -> "other"
+                else -> entry.state
+            }
+            entry.taskId to key
+        }
+        val summary = labels.entries.joinToString(" · ") { (key, label) -> "$label ${states.count { it.second == key }}" }
         val session = if (SyncSession.token() == null) "等待会话凭证\n" else ""
         AlertDialog.Builder(this@MainActivity).setTitle("报告与照片同步")
-            .setMessage(session + summary + "\n" + rows.joinToString("\n") { "${it.taskId} · ${labels[it.state]}" })
+            .setMessage(session + summary + "\n" + states.joinToString("\n") { (id, state) -> "$id · ${labels[state]}" })
             .setPositiveButton("关闭", null).show()
     }
 

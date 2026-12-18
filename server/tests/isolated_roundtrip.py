@@ -170,8 +170,8 @@ def main():
         with disposable_database(tmp, env) as url:
             # Force an explicit disposable database. Never invoke deploy or online smoke scripts.
             subprocess.run([sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q",
-                            "--tb=no", "server/tests/test_api.py"], cwd=ROOT, env=dict(env, TEST_DATABASE_URL=url),
-                           check=True, timeout=180)
+                            "--tb=no", "server/tests/test_api.py", "server/tests/test_report_parity.py"],
+                           cwd=ROOT, env=dict(env, TEST_DATABASE_URL=url), check=True, timeout=180)
             settings = Settings(url, tmp / "photos", secrets.token_hex(32), secrets.token_hex(32))
             with loopback_api(tmp, env, settings) as port:
                 context = ssl.create_default_context(cafile=str(tmp / "test.crt"))

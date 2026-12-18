@@ -22,8 +22,9 @@ from PIL import Image, UnidentifiedImageError
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from pydantic import ValidationError
 
-from .models import Asset, DispatchRequest, Report, Step, Template
+from .models import Asset, DispatchRequest, Report, ReportSnapshot, Step, Template
 
 ROOT = Path(__file__).resolve().parent.parent
 Image.MAX_IMAGE_PIXELS = 40_000_000
@@ -148,12 +149,16 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(422, "未配置该终端")
         with db() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (body.deviceId,))
+            # File imports and server dispatch share an ID namespace, including in races.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (body.taskId,))
             original = conn.execute("SELECT * FROM tasks WHERE id=%s", (body.taskId,)).fetchone()
             request_data = body.model_dump(mode="json")
             if original:
                 if original["request"] != request_data:
                     raise HTTPException(409, "同一任务编号的下发内容不一致")
                 return original["envelope"]
+            if conn.execute("SELECT 1 FROM reports WHERE task_id=%s", (body.taskId,)).fetchone():
+                raise HTTPException(409, "任务编号已被离线报告占用")
             if conn.execute("SELECT 1 FROM tasks WHERE device_id=%s AND status <> 'completed'", (body.deviceId,)).fetchone():
                 raise HTTPException(409, "终端已有未完成任务")
             template_row = conn.execute("SELECT payload FROM catalog WHERE kind='template' AND id=%s", (body.templateId,)).fetchone()
@@ -212,8 +217,69 @@ def create_app(settings: Settings | None = None):
                 audit(conn, actor, task_id, "task.received")
         return {"accepted": True}
 
+    def check_import_catalog(conn, data):
+        # No server assignment: protect registered rules on first import, without
+        # binding historical retries or independent v1 templates to today's catalog.
+        template, asset = data["template"], data["asset"]
+        registered = conn.execute("""SELECT t.payload AS template, a.payload AS asset FROM catalog t
+            LEFT JOIN catalog a ON a.kind='asset' AND a.id=%s
+            WHERE t.kind='template' AND t.id=%s""", (asset["id"], template["id"])).fetchone()
+        if not registered:
+            if template.get("source"):
+                raise HTTPException(422, "未登记的源表模板")
+            return
+        source = registered["template"]
+        if template.get("category") != source.get("category") or template.get("source") != source.get("source"):
+            raise HTTPException(422, "源表或巡检类别与目录不符")
+        if (asset["id"] not in source["assetIds"] or not registered["asset"]
+                or any(registered["asset"].get(k) != v for k, v in asset.items())):
+            raise HTTPException(422, "设备名称、位置或资产码与模板目录不符")
+        # An offline report can be scoped to the one asset it documents. Older
+        # cabinet exports had no asset list. Neither format can broaden the catalog.
+        scope = template["assetIds"]
+        unscoped_cabinet = not scope and template["id"] == "template-cabinet-inspection"
+        if not unscoped_cabinet and scope not in (source["assetIds"], [asset["id"]]):
+            raise HTTPException(422, "设备范围与模板目录不符")
+        if template["timeSlots"] != source.get("timeSlots", []):
+            raise HTTPException(422, "巡检时段与模板目录不符")
+        schedule = data.get("schedule")
+        if schedule and (schedule.get("shift") not in {"白班", "夜班"}
+                         or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", schedule["timeSlot"])):
+            raise HTTPException(422, "班次或巡检时间无效")
+        original = {step["id"]: Step.model_validate(step) for step in source["steps"]}
+        issued = [Step.model_validate(s["step"]) for s in data["steps"]]
+        revised = template["version"] > source["version"]
+        if template["version"] < source["version"] or (not revised and [s.id for s in issued] != list(original)):
+            raise HTTPException(422, "模板版本或步骤顺序与目录不符")
+        for step in issued:
+            ref = original.get(step.id)
+            if ref is None:
+                if not revised or step.type != "photo_check" or step.fields:
+                    raise HTTPException(422, "新增步骤不能更改源表读数")
+                continue
+            # v1 can represent an absent unit as the empty string.
+            for field in step.fields + ref.fields:
+                field.unit = field.unit or ""
+            if (step.type != ref.type or step.fields != ref.fields
+                    or step.requirements.minPhotos < ref.requirements.minPhotos
+                    or (not revised and ref.requirements.resultRequired and not step.requirements.resultRequired)):
+                raise HTTPException(422, "检查项、阈值或证据要求与目录不符")
+
+    def check_dispatch_snapshot(conn, data, actor, *, first_receipt=False):
+        task = conn.execute("SELECT device_id,envelope FROM tasks WHERE id=%s", (data["taskId"],)).fetchone()
+        if not task:
+            if first_receipt:
+                check_import_catalog(conn, data)
+            return
+        if task["device_id"] != actor:
+            raise HTTPException(403, "任务不属于该终端")
+        snapshot = task["envelope"]["payload"]
+        if (any(data.get(k) != snapshot.get(k) for k in ("template", "asset", "assignee", "schedule"))
+                or [s["step"] for s in data["steps"]] != snapshot["steps"]):
+            raise HTTPException(409, "报告与服务器下发的任务快照不一致")
+
     @app.post("/api/inspection/reports")
-    def receive_report(body: Report, response: Response, idempotency_key: str = Header(default=""), actor=Depends(device)):
+    def receive_report(body: ReportSnapshot, response: Response, idempotency_key: str = Header(default=""), actor=Depends(device)):
         if idempotency_key != body.taskId:
             raise HTTPException(422, "Idempotency-Key 必须等于 taskId")
         data = body.model_dump(mode="json", exclude_none=True)
@@ -225,14 +291,13 @@ def create_app(settings: Settings | None = None):
                 if previous["device_id"] != actor or previous["digest"] != digest:
                     raise HTTPException(409, "同一任务编号已收到不同报告")
                 return receipt(conn, body.taskId)
-            task = conn.execute("SELECT * FROM tasks WHERE id=%s", (body.taskId,)).fetchone()
-            if task:
-                if task["device_id"] != actor:
-                    raise HTTPException(403, "任务不属于该终端")
-                snapshot = task["envelope"]["payload"]
-                if any(data.get(k) != snapshot.get(k) for k in ["template", "asset", "assignee", "schedule"]) or [s["step"] for s in data["steps"]] != snapshot["steps"]:
-                    raise HTTPException(409, "报告与服务器下发的任务快照不一致")
-            # Unknown task ids are accepted for existing offline/file-import workflows.
+            # A matching receipt was already validated on its original server version.
+            # Enforce current evidence rules on every new insertion, including file imports.
+            check_dispatch_snapshot(conn, data, actor, first_receipt=True)
+            try:
+                Report.model_validate(data)
+            except ValidationError as exc:
+                raise HTTPException(422, exc.errors(include_input=False, include_context=False, include_url=False)) from None
             conn.execute("INSERT INTO reports(task_id,device_id,payload,digest) VALUES(%s,%s,%s,%s)", (body.taskId, actor, Jsonb(data), digest))
             for item in body.steps:
                 for photo in item.photos:
@@ -316,6 +381,8 @@ def create_app(settings: Settings | None = None):
             for photo in conn.execute("SELECT storage_key,metadata FROM photos WHERE task_id=%s", (task_id,)):
                 verified_photo(photo)
             if row["state"] != "complete":
+                # Detect ID collisions that predate the shared dispatch/import lock.
+                check_dispatch_snapshot(conn, row["payload"], actor)
                 conn.execute("UPDATE reports SET state='complete',finalized_at=now() WHERE task_id=%s", (task_id,))
                 conn.execute("UPDATE tasks SET status='completed',completed_at=now() WHERE id=%s", (task_id,))
                 audit(conn, actor, task_id, "report.finalized")

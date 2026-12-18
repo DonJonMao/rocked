@@ -12,6 +12,8 @@ data class InspectionSyncEntry(
     val lastError: String? = null,
     /** Non-zero only while an upload is actively in flight. */
     val sendingAtEpochMs: Long = 0L,
+    /** Room-only destination and content binding, never accepted from a legacy JSON queue. */
+    @Transient val serverBinding: String? = null,
 ) {
     companion object {
         const val STATE_PENDING = "pending"

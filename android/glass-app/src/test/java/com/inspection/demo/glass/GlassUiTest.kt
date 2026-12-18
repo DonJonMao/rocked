@@ -138,6 +138,454 @@ class GlassUiTest {
         fail("Photo not saved: ${ui.message}")
     }
 
+    private fun quickTask(id: String = "quick"): Job {
+        val message = ProtocolCodec.decode(File("../../protocol/task-dispatch.example.json").readText())
+        val task = ProtocolCodec.payload(message, TaskDispatchPayload::class.java) as TaskDispatchPayload
+        return Job(id, task, local = true, draft = Draft(assetCode = task.asset.code, confirmed = true))
+    }
+
+    private fun prepareLocal(id: String = "quick", withPhoto: Boolean = false): Job {
+        val job = quickTask(id)
+        val opened = job.submit(job.candidate()).copy(draft = Draft("normal", mapOf("condensingPressure" to "900")))
+        if (!withPhoto) return opened
+        val key = "photo-" + uuid()
+        val dest = File(app.filesDir, "photos/$key.jpg")
+        File("../../protocol/photo-0001.png").copyTo(dest)
+        val meta = EvidenceArchive.describe(dest, key, checkNotNull(opened.current).id)
+        return opened.copy(photos = mapOf(key to meta))
+    }
+
+    @Test fun emptyDateCannotBypassChecksByChoosingAssigneeLast() {
+        open()
+        tap("本机巡检")
+        tap("冷水机组巡检")
+        press(KeyEvent.KEYCODE_ENTER)
+        tap("日期")
+        tap("清空输入")
+        tap("确认输入")
+        tap("时段")
+        tap("03:00")
+        tap("班次")
+        tap("夜班")
+        tap("执行人")
+        press(KeyEvent.KEYCODE_ENTER)
+        assertTrue(ui.message.contains("合法日期"))
+        assertTrue(ui.selected.startsWith("日期"))
+        assertTrue(store.load().isEmpty())
+        tap("日期")
+        type("2026-12-18")
+        tap("核对建单")
+        tap("创建并开始巡检")
+        assertEquals("2026-12-18", saved.task.schedule?.date)
+    }
+
+    @Test fun deniedCaptureWhileEditingWaitsForLastKeyToPersist() {
+        store.save(null, prepareLocal().copy(draft = Draft()))
+        open()
+        shadowOf(app).denyPermissions(Manifest.permission.CAMERA)
+        tap("拍照")
+        tap("冷凝压力")
+        find("1")
+        val gate = java.util.concurrent.CountDownLatch(1)
+        MainActivity.disk.execute { gate.await(5, TimeUnit.SECONDS) }
+        fun enter() {
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        }
+        try {
+            enter()
+            assertTrue(ui.busy)
+            activity.onRequestPermissionsResult(101, arrayOf(Manifest.permission.CAMERA),
+                intArrayOf(PackageManager.PERMISSION_DENIED))
+            assertEquals("1", ui.selected)
+            enter()
+        } finally { gate.countDown() }
+        settle()
+        assertEquals("11", store.load().single().draft.readings["condensingPressure"])
+        assertTrue(ui.message.contains("未获授权"))
+        tap("放弃本次拍摄")
+        assertNull(saved.capture)
+    }
+
+    @Test fun phoneFinalCannotEnterOutboxWithCorruptedEarlierPhoto() {
+        val item = prepareLocal(withPhoto = true)
+        val final = item.submit(item.candidate()).copy(local = false, draft = Draft(confirmed = true))
+        val prior = store.save(null, final)
+        val meta = prior.photos.values.single()
+        val file = store.photo(meta)
+        val original = file.readBytes()
+        file.writeText("damage")
+        val failure = assertThrows(EvidenceFailure::class.java) { store.save(prior, prior.submit(prior.candidate())) }
+        assertEquals(meta, failure.meta)
+        assertEquals(prior, store.load().single())
+        file.writeBytes(original)
+        assertNotNull(store.save(prior, prior.submit(prior.candidate())).pending)
+    }
+
+    @Test fun wrongDeviceCanBeCancelledAndReopened() {
+        store.save(null, quickTask().copy(draft = Draft()))
+        open()
+        press(KeyEvent.KEYCODE_BACK)
+        tap("取消本机任务")
+        tap("返回")
+        assertEquals("quick", store.load().single().id)
+        tap("取消本机任务")
+        tap("确认取消")
+        assertNull(activity.job)
+        tap("本机巡检")
+        tap("冷水机组巡检")
+        press(KeyEvent.KEYCODE_ENTER)
+        tap("时段")
+        tap("03:00")
+        tap("班次")
+        tap("夜班")
+        tap("执行人")
+        press(KeyEvent.KEYCODE_ENTER)
+        tap("返回修改")
+        assertEquals(1, store.load().size)
+        tap("核对建单")
+        tap("创建并开始巡检")
+        assertNotEquals("quick", saved.id)
+        assertEquals(Draft(), saved.draft)
+        assertEquals(2, store.load().size)
+    }
+
+    @Test fun pausedJobCanBrowseCompletedReportAndRecoverSameDraft() {
+        fun Job.next() = submit(candidate())
+        val final = prepareLocal("old").next().copy(draft = Draft(confirmed = true)).next()
+        store.save(null, final)
+        val active = store.save(null, prepareLocal())
+        open()
+        tap("暂停巡检")
+        tap("返回工作台")
+        tap("历史报告")
+        press(KeyEvent.KEYCODE_ENTER)
+        find("导出本单")
+        press(KeyEvent.KEYCODE_BACK)
+        press(KeyEvent.KEYCODE_BACK)
+        tap("恢复当前任务")
+        tap("继续巡检")
+        assertEquals(active.draft, saved.draft)
+        assertEquals(active.id, saved.id)
+        assertEquals(final.report, store.load().single { it.id == "old" }.report)
+    }
+
+    private fun damagedReview(restart: Boolean) {
+        val entered = prepareLocal(withPhoto = true)
+        val review = store.save(null, entered.submit(entered.candidate()))
+        val meta = entered.photos.values.single()
+        open()
+        if (restart) {
+            val file = store.photo(meta)
+            val bytes = file.readBytes()
+            bytes[bytes.size / 2] = (bytes[bytes.size / 2].toInt() xor 1).toByte()
+            file.writeBytes(bytes)
+            controller.recreate()
+            settle()
+        } else assertTrue(store.photo(meta).delete())
+        tap("[未勾选]")
+        tap("最终提交")
+        assertNull(saved.finished)
+        assertNull(store.load().single().report)
+        assertTrue(ui.message, ui.message.contains("第 2 项") && ui.message.contains("照片 1"))
+        tap("保留原单并复检")
+        tap("确认转入复检")
+        assertNotEquals(review.id, saved.id)
+        assertEquals(0, saved.index)
+        assertTrue(saved.photos.isEmpty() && saved.records.isEmpty())
+        assertEquals(Draft(), saved.draft)
+        val prior = store.load().single { it.id == review.id }
+        assertEquals(review.id, saved.recheckOf)
+        assertEquals("review", prior.stopped?.status)
+        assertEquals(setOf(meta.photoId), prior.stopped?.damaged)
+        assertEquals(review.photos, prior.photos)
+        assertEquals(review.records, prior.records)
+        assertNull(prior.report)
+        assertFalse(prior.editable)
+        controller.recreate()
+        settle()
+        assertEquals(0, saved.index)
+        assertNotEquals(review.id, saved.id)
+    }
+
+    @Test fun missingPreviousPhotoAtFinalReviewWithoutRestart() = damagedReview(false)
+    @Test fun sameNameTamperingBeforeFinalReviewOnRestart() = damagedReview(true)
+
+    @Test fun abortKeepsSnapshotRejectsLateCaptureAndSurvivesWriteFailure() {
+        val original = store.save(null, prepareLocal(withPhoto = true))
+        open()
+        shadowOf(app).grantPermissions(Manifest.permission.CAMERA)
+        val shot = java.util.concurrent.CountDownLatch(1)
+        lateinit var late: (Boolean) -> Unit
+        activity.camera = Camera { path, done ->
+            File("../../protocol/photo-0001.png").copyTo(path)
+            late = done
+            shot.countDown()
+        }
+        tap("拍照")
+        assertTrue(shot.await(5, TimeUnit.SECONDS))
+        press(KeyEvent.KEYCODE_BACK)
+        tap("中止并保留记录")
+        tap("选错设备")
+        val root = File(app.filesDir, "inspections")
+        val intact = File(app.filesDir, "held")
+        assertTrue(root.renameTo(intact))
+        root.writeText("storage unavailable")
+        tap("确认中止")
+        assertTrue(ui.message.contains("失败"))
+        assertEquals(original.id, saved.id)
+        assertTrue(root.delete() && intact.renameTo(root))
+        tap("确认中止")
+        assertNull(activity.job)
+        late(true)
+        settle()
+        controller.recreate()
+        settle()
+        assertNull(activity.job)
+        val retained = store.load().single()
+        assertEquals(original.photos, retained.photos)
+        assertEquals(original.records, retained.records)
+        assertEquals(original.draft, retained.draft)
+        assertTrue(store.damaged(retained).isEmpty())
+        assertFalse(retained.editable)
+        assertNull(retained.finished)
+        assertNull(retained.report)
+        tap("历史报告")
+        find("中止")
+    }
+
+    @Test fun editingWhileDiskIsSlowNeverLosesAKeyOrExecutesASubmit() {
+        store.save(null, quickTask().copy(draft = Draft()))
+        open()
+        tap("现场资产码")
+        find("1")
+        // Measure menu direction before blocking disk. A swipe from 1 to 2 was
+        // RIGHT in 0.2.0. The new code menu also supports the reverse ordering.
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        val toTwo = if (ui.selected == "2") KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        val gate = java.util.concurrent.CountDownLatch(1)
+        MainActivity.disk.execute { gate.await(5, TimeUnit.SECONDS) }
+        fun key(code: Int) {
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        }
+        try {
+            key(KeyEvent.KEYCODE_ENTER)
+            assertTrue(ui.busy)
+            key(toTwo)
+            assertEquals("2", ui.selected)
+            key(KeyEvent.KEYCODE_ENTER)
+            key(KeyEvent.KEYCODE_ENTER)
+            key(KeyEvent.KEYCODE_BACK)
+        } finally { gate.countDown() }
+        settle()
+        assertEquals("122", saved.draft.assetCode)
+        assertEquals(0, saved.index)
+        assertTrue(saved.records.isEmpty())
+        controller.pause().stop().restart().start().resume()
+        controller.recreate()
+        settle()
+        assertEquals("122", saved.draft.assetCode)
+    }
+
+    @Test fun stoppingIsUnavailableForPhoneDraftAckAndTerminalOrClosedLocalJob() {
+        val phone = quickTask().copy(local = false)
+        val pending = phone.submit(phone.candidate())
+        val last = prepareLocal().let { it.submit(it.candidate()) }.copy(local = false, draft = Draft(confirmed = true))
+        val terminal = last.submit(last.candidate()).let {
+            it.acknowledge(StepAckPayload(it.current!!.id, it.index + 1, true, requestId = it.pending!!.requestId))
+        }
+        assertTrue(terminal.waitingTerminal)
+        for (job in listOf(phone, pending, terminal, quickTask().stop("选错设备"))) {
+            assertFalse(job.canStop)
+            assertThrows(IllegalArgumentException::class.java) { job.stop("拒绝旁路") }
+        }
+        store.save(null, pending)
+        open()
+        repeat(8) {
+            assertFalse(ui.selected.contains("取消") || ui.selected.contains("中止"))
+            press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        }
+        assertEquals(pending.pending, store.load().single().pending)
+    }
+
+    @Test fun v020SnapshotsAreStillReadableIncludingInterruptedActiveJobAndImmutableReport() {
+        val item = prepareLocal("archived", true)
+        val last = item.submit(item.candidate()).copy(draft = Draft(confirmed = true))
+        val finished = last.submit(last.candidate())
+        val paused = prepareLocal().copy(paused = true, serial = 8)
+        val root = File(app.filesDir, "inspections").apply { mkdirs() }
+        fun old(job: Job): File {
+            val json = com.google.gson.Gson().toJson(job)
+            assertFalse(json.contains("\"recheckOf\"") || json.contains("\"stopped\""))
+            return File(root, PhotoIntegrity.sha256(job.id.toByteArray()) + ".json").apply {
+                writeText(PhotoIntegrity.sha256(json.toByteArray()) + "\n" + json)
+            }
+        }
+        val file = old(finished)
+        val original = file.readBytes()
+        old(paused)
+        open()
+        assertEquals(paused, saved)
+        tap("继续巡检")
+        assertEquals(9L, saved.serial)
+        tap("暂停巡检")
+        tap("中止并保留记录")
+        tap("计划或人员有误")
+        tap("确认中止")
+        assertNull(activity.job)
+        val closed = store.load().single { it.id == paused.id }
+        assertEquals("aborted", closed.stopped?.status)
+        assertEquals("计划或人员有误", closed.stopped?.reason)
+        assertTrue(java.time.OffsetDateTime.parse(closed.stopped!!.at).year > 2020)
+        assertFalse(closed.active)
+        assertThrows(IllegalArgumentException::class.java) { store.save(closed, closed.copy(stopped = null)) }
+        assertThrows(IllegalArgumentException::class.java) { store.save(paused, paused) }
+        assertThrows(IllegalArgumentException::class.java) { store.save(null, quickTask(paused.id)) }
+        assertArrayEquals(original, file.readBytes())
+        assertEquals(finished, store.load().single { it.id == finished.id })
+        EvidenceArchive.write(finished.report!!, java.io.ByteArrayOutputStream(), store::photo)
+    }
+
+    @Test fun failedRecheckCreationCanResumeFromHistoryWithNewEvidenceAndExactlyOneLink() {
+        val before = prepareLocal(withPhoto = true)
+        val interrupted = store.save(null, before.submit(before.candidate()))
+        val original = interrupted.photos.values.single()
+        assertTrue(store.photo(original).delete())
+        val archived = store.save(interrupted, interrupted.stop("照片缺失", setOf(original.photoId)))
+        assertFalse(archived.active)
+        assertEquals("review", archived.stopped?.status)
+        assertThrows(IllegalArgumentException::class.java) {
+            store.save(null, archived.recheck("invalid").copy(draft = Draft(confirmed = true)))
+        }
+        open()
+        tap("历史报告")
+        tap("待复查")
+        tap("开始复检")
+        tap("确认转入复检")
+        assertEquals(archived.id, saved.recheckOf)
+        assertEquals(1, store.load().count { it.active })
+        tap("完成本项")
+        assertEquals(0, saved.index)
+        tap("现场资产码")
+        type(saved.task.asset.code)
+        tap("[未勾选]")
+        tap("完成本项")
+        tap("冷凝压力")
+        type("901")
+        result("正常")
+        picture()
+        tap("完成本项")
+        tap("[未勾选]")
+        tap("最终提交")
+        val report = checkNotNull(saved.report)
+        assertEquals(archived.id, report.recheckOf)
+        assertEquals("901", report.steps[1].completion!!.readings.values.single())
+        assertNotEquals(original.photoId, report.steps[1].photos.single().photoId)
+        assertEquals(archived, store.load().single { it.id == archived.id })
+        assertThrows(IllegalArgumentException::class.java) { store.save(null, archived.recheck("duplicate")) }
+        assertEquals(1, store.load().count { it.finished != null })
+    }
+
+    @Test fun damagedCurrentPhotoCanBeReplacedButNeverSubmittedOrCountedAsHistory() {
+        val active = store.save(null, prepareLocal(withPhoto = true))
+        val old = active.photos.values.single()
+        store.photo(old).appendText("tamper")
+        open()
+        tap("完成本项")
+        assertEquals(1, saved.index)
+        assertTrue(ui.message.contains("照片 1"))
+        shadowOf(app).grantPermissions(Manifest.permission.CAMERA)
+        activity.camera = Camera { path, callback ->
+            File("../../protocol/photo-0001.png").copyTo(path)
+            callback(true)
+        }
+        tap("照片 1")
+        tap("重拍替换")
+        tap("确认放弃")
+        for (i in 1..200) {
+            Thread.sleep(10)
+            settle()
+            if (saved.capture == null) break
+        }
+        assertNull(saved.capture)
+        val replacement = saved.currentPhotos.single()
+        assertNotEquals(old.photoId, replacement.photoId)
+        tap("完成本项")
+        assertEquals(listOf(replacement.photoId), saved.records[replacement.stepId]?.photoIds)
+        assertTrue(store.damaged(saved).isEmpty())
+    }
+
+    @Test fun doubleTapAcrossConfirmationAndSleepDuringSlowWriteCannotSubmitOrDropInput() {
+        store.save(null, quickTask().copy(draft = Draft()))
+        open()
+        press(KeyEvent.KEYCODE_BACK)
+        tap("取消本机任务")
+        press(KeyEvent.KEYCODE_ENTER)
+        assertTrue(saved.active)
+        tap("返回当前项")
+        tap("现场资产码")
+        find("7")
+        val gate = java.util.concurrent.CountDownLatch(1)
+        MainActivity.disk.execute { gate.await(8, TimeUnit.SECONDS) }
+        try {
+            repeat(3) {
+                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+            }
+            controller.pause().stop()
+        } finally { gate.countDown() }
+        controller.restart().start().resume()
+        settle()
+        controller.recreate()
+        settle()
+        assertEquals("777", saved.draft.assetCode)
+        assertFalse(saved.draft.confirmed)
+        assertEquals(0, saved.index)
+    }
+
+    @Test fun reviewingAnEarlierDamagedPhotoCanStartRecheckWithoutAttemptingSubmission() {
+        val entered = prepareLocal(withPhoto = true)
+        val review = store.save(null, entered.submit(entered.candidate()))
+        open()
+        store.photo(entered.photos.values.single()).appendText("tampered")
+        tap("逐项复核")
+        tap("下一项")
+        tap("查看照片")
+        assertTrue(ui.message, ui.message.contains("第 2 项") && ui.message.contains("照片 1"))
+        tap("保留原单并复检")
+        tap("确认转入复检")
+        assertEquals(review.id, saved.recheckOf)
+        assertEquals(0, saved.index)
+        assertFalse(saved.draft.confirmed)
+        assertNull(store.load().single { it.id == review.id }.report)
+    }
+
+    @Test fun decimalEditorPreservesExponentPlusAndSpacesAndClearsHiddenTime() {
+        store.save(null, prepareLocal().copy(draft = Draft()))
+        open()
+        tap("冷凝压力")
+        type("1e2")
+        assertEquals("1e2", store.load().single().draft.readings["condensingPressure"])
+        tap("冷凝压力")
+        tap("清空输入")
+        tap("空格")
+        "+12.50".forEach { tap(it.toString()) }
+        tap("空格")
+        tap("确认输入")
+        result("异常")
+        tap("故障时间")
+        type("03:12")
+        assertEquals("03:12", saved.draft.faultTime)
+        result("正常")
+        assertNull(store.load().single().draft.faultTime)
+        tap("完成本项")
+        val item = store.load().single().records.getValue("chiller-pressure")
+        assertEquals(" +12.50 ", item.readings["condensingPressure"])
+        assertNull(item.faultTime)
+    }
+
     @Test fun offlineChillerUsingOnlyTempleKeysAndRestart() {
         open()
         assertEquals("本机巡检", ui.selected)

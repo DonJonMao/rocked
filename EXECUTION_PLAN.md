@@ -1,5 +1,36 @@
 # 执行计划
 
+## 2026-12-18 · Glass 3 0.2.1 二轮复核
+
+从 `680088e52dd6357ee2ec03e1391384dd106de1de` 创建同一仓库的独立工作树 `~/rocked-021` 和本地分支 `glass3/0.2.1`。主工作区仍在原分支，保留未提交修改、现场配置和两份旧包。本轮仅本地提交，未推送、合并、部署、发布或连接个人设备。交付物与取件说明见[验收记录](android/GLASS3_ACCEPTANCE.md)。
+
+- [x] 核对二轮附件全部材料。对照参考补丁，执行 `git apply --check`。先在基线重建 Web JSON，核对 gzip 与原件，完整模型复现 86 个误收，CSV 与附件相同。原版单机 6 个定向用例均失败，慢写输入 122 仅保留 1。手机旧演示积压触发 1 次回环连接。
+- [x] 本机任务可返回核对、取消、保留草稿暂停或二次确认中止。前序坏图按步骤和照片定位，留存原任务并从新 ID 复检。保留双端派单和回执锁定。另修空日期绕过、拒权打断慢写、双端末步发出前漏查前序原图和取消后残留文件。
+- [x] 统一类别、备注、十进制、未知字段、故障时间、设备及快照校验。新增同摘要历史重试、离线编号冲突、来源绑定和 Room 升级回归。Web 修复跨步骤结果误显、首末仅拍照配置和旧草稿结果清理。30 个镜腿码中位数由 101 降至 59 次，逐码见[操作表](android/GLASS3_SDK_NOTES.md)。已核对实际 AAR 的 V2 拍照能力和配置。
+- [x] 在 Linux ARM64、Node 24.24.0、npm 10.8.2、Playwright 1.64.1 / Chromium 156.0.8078.4 执行离线锁文件安装、类型、lint、单测和构建。Web 单测 61/61，开发和生产 E2E 各 36/36。隔离副本核对源码和锁文件。三种视口截图共 60 张，保存在忽略目录 `artifacts/screenshots/glass3-021/`。
+- [x] 原 1,184 例三端各 547 允许、637 拒绝，逐条零差异。独立 X01–X11 各 4 允许、7 拒绝。120 种派单及 12 份 v1 示例通过。JDK 17.0.21、Gradle 8.6、SDK 34、Robolectric API 28/34。三模块 Debug 和 Release 各 178 项通过（协议 69、手机 61、眼镜 48），各仅跳过真实服务器联调 1 项。纯 JVM 子集与以上重叠，不重复计数。六组 lint 无错误，Debug 34 个警告、Release 33 个警告。其中各 14 条涉及第三方 rkutils、手机 SDK 和 MinIO 的信任管理器，须由厂商复核。两端均已组装，Debug 核验签名，未签名 Release 只检查。
+- [x] Python 3.11.7 与锁定的 25 个依赖匹配，包括 Pydantic 2.14.3。临时 PostgreSQL 16.16 隔离检查 73/73（72 个 API 用例及 1 项完整模型逐条验证）。Starlette 提示 TestClient 的 httpx 依赖将弃用。隔离 HTTPS 手机 JVM 回环逐项核对 123 单、1,703 步、9 份合成照片引用。同一任务仅归档一次，已清理测试容器。另测隔离管理台 3 个视口、3 张合成照片、刷新及文件下载，保留另外 4 张截图。
+- [x] 台账 4 项、导出 5 项、清单 1 项、模拟 ADB 安装与拒绝路径通过。从最终 ZIP 再验 16 个载荷的清单、证书、权限和样例，并用压缩包中的导出脚本重跑取回、清理和故障用例。两份 0.2.0 均独立演练同签升级。模拟安装不代表真机已保留数据。
+- [ ] macOS、眼镜系统与 OTA、真实输入、拍摄与私有目录、USB 取回、覆盖升级、手机 AK/SK、蓝牙/P2P、真实服务和正式签名待验证。使用[一页现场表](android/MAC_FIRST_RUN.md)和[完整验收表](android/SMOKE_TEST.md)记录实测。
+
+使用附件 README 的 `verify-web.mjs`、`Glass3_Server_Parity.py --edges`、`Glass3_Web_Edges.mjs`、`Glass3_Input_Estimate.py` 及 `verify-examples.py`。参考补丁检查仅针对基线。回归命令在仓库根目录执行，Python 环境按[隔离回环说明](server/tests/README.md)准备。构建机使用本地 Gradle 离线仓库，常规环境可省略 `--offline -I "$MAVEN_INIT"`。
+
+```bash
+npm ci --offline --no-fund --no-audit
+npm run typecheck && npm run lint && npm run test && npm run build
+npm run test:e2e -- --workers=4 --fully-parallel
+DEMO_BUILD=1 npm run test:e2e -- --workers=4 --fully-parallel
+android/jvm-client-test.sh
+python3 -B server/tests/isolated_roundtrip.py
+cd android
+./host-smoke.sh --offline -I "$MAVEN_INIT"
+python3 -B package-mac-debug.py --cert-sha256 "$CERT" --offline -I "$MAVEN_INIT"
+./verify-mac-zip.sh "$ZIP" "$ZIP_SHA256" "$OLD_APK" "$CERT"
+```
+
+`CERT` 取自既有可信记录，`OLD_APK` 为独立核过摘要的 0.2.0 眼镜 APK。最后一步只用模拟 ADB。构建时新生成演练报告时间和任务编号，每次以新 ZIP 的摘要为准。
+
+
 ## 2026-12-18 · Glass 3 本机巡检与手机派单
 
 本轮基于 `9a82ba7` 和已有未提交联调代码，参照审查基线 `b26fb0b`。本次提交已整合远端 `b26fb0b` 的更改。未发布 APK、部署、接触已运行后端或安装到设备。原公开候选目录保持不变。[验收记录](android/GLASS3_ACCEPTANCE.md) 中的本地构建结果对应整合前的私有候选，源码仓库不包含本次安装包或现场配置。

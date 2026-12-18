@@ -72,17 +72,18 @@ data class SyncQueueEntity(
     val nextAttemptAtEpochMs: Long,
     val lastError: String?,
     val sendingAtEpochMs: Long,
+    val serverBinding: String? = null,
 ) {
     fun toProtocol(): InspectionSyncEntry = InspectionSyncEntry(
         reportId, taskId, reportJson, enqueuedAtEpochMs, state, attempts,
-        nextAttemptAtEpochMs, lastError, sendingAtEpochMs,
+        nextAttemptAtEpochMs, lastError, sendingAtEpochMs, serverBinding,
     )
 
     companion object {
         fun fromProtocol(entry: InspectionSyncEntry) = SyncQueueEntity(
             entry.reportId, entry.taskId, entry.reportJson, entry.enqueuedAtEpochMs,
             entry.state, entry.attempts, entry.nextAttemptAtEpochMs,
-            entry.lastError, entry.sendingAtEpochMs,
+            entry.lastError, entry.sendingAtEpochMs, entry.serverBinding,
         )
     }
 }
@@ -103,7 +104,7 @@ interface SyncQueueDao {
 
 }
 
-@Database(entities = [TaskSnapshotEntity::class, TaskHistoryEntity::class, SyncQueueEntity::class], version = 3, exportSchema = false)
+@Database(entities = [TaskSnapshotEntity::class, TaskHistoryEntity::class, SyncQueueEntity::class], version = 4, exportSchema = false)
 abstract class InspectionDatabase : RoomDatabase() {
     abstract fun taskSnapshotDao(): TaskSnapshotDao
     abstract fun taskHistoryDao(): TaskHistoryDao
@@ -118,8 +119,16 @@ abstract class InspectionDatabase : RoomDatabase() {
                     context.applicationContext,
                     InspectionDatabase::class.java,
                     "inspection-phone.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
             }
+
+        // v3 never recorded who issued the task. Do not infer an upload grant
+        // from an old report, an asset code, or a newly configured server.
+        internal val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE inspection_sync_queue ADD COLUMN serverBinding TEXT")
+            }
+        }
 
         private val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {

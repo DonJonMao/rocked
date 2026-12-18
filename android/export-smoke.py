@@ -100,4 +100,9 @@ else: sys.exit(1)
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--bundle-root']:
+        root = Path(sys.argv[2]).resolve(strict=True)
+        del sys.argv[1:3]
+        SCRIPT = root / 'docs/glass-export.py'
+        BUNDLE = root / 'samples/synthetic.zip'
     unittest.main()

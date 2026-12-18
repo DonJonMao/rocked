@@ -1,6 +1,6 @@
 import { createInitialState } from '../data/seed';
 import type { AppState, AuditEvent, Command, Draft, StepDefinition, StepRecord, Task, Template } from './types';
-import { allowedResults, isInactive, readingErrors, resultLabel } from './readings';
+import { allowedResults, allowsStepResult, isInactive, readingErrors, resultLabel } from './readings';
 
 export function validateTemplate(template: Template): string[] {
   const errors: string[] = [];
@@ -31,6 +31,8 @@ export function validateTemplate(template: Template): string[] {
   return errors;
 }
 
+const faultTimePattern = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/;
+
 export function validateStep(task: Task, step: StepDefinition, record: StepRecord): string[] {
   const errors: string[] = [];
   if (step.type === 'asset_check') {
@@ -42,10 +44,18 @@ export function validateStep(task: Task, step: StepDefinition, record: StepRecor
   if (record.photoIds.length < step.requirements.minPhotos) {
     errors.push(`请先拍摄或选择至少 ${step.requirements.minPhotos} 张照片`);
   }
+  if (!allowsStepResult(step) && record.draft.result !== undefined) {
+    errors.push('本步未配置检查结果');
+  }
   if (step.requirements.resultRequired && !record.draft.result) errors.push('请选择检查结果');
   if (record.draft.result === 'abnormal' && !record.draft.note?.trim()) errors.push('请填写异常说明');
   if (record.draft.result && !allowedResults(task.templateSnapshot).includes(record.draft.result)) errors.push('该模板不支持此检查状态');
   if (isInactive(record.draft.result) && !record.draft.note?.trim()) errors.push('请说明关机、待机或不涉及的原因');
+  const fields = new Set((step.fields ?? []).map(field => field.id));
+  if (Object.keys(record.draft.readings ?? {}).some(key => !fields.has(key))) errors.push('存在未定义的检查字段');
+  if (record.draft.faultTime && (record.draft.result !== 'abnormal' || !faultTimePattern.test(record.draft.faultTime))) {
+    errors.push('仅异常项可填故障发现时间，格式应为 HH:mm');
+  }
   errors.push(...readingErrors(step, record.draft));
   if (step.type === 'review_submit') {
     if (task.stepRecords.slice(0, -1).some((entry) => entry.status !== 'completed')) errors.push('请先完成前面的全部步骤');
@@ -59,7 +69,7 @@ function checkDraft(draft: Draft): void {
   if (draft.note !== undefined && typeof draft.note !== 'string') throw new Error('异常说明格式无效');
   if (draft.assetCode !== undefined && typeof draft.assetCode !== 'string') throw new Error('资产码格式无效');
   if (draft.readings !== undefined && (!draft.readings || typeof draft.readings !== 'object' || Array.isArray(draft.readings) || Object.values(draft.readings).some(value => typeof value !== 'string'))) throw new Error('读数格式无效');
-  if (draft.faultTime !== undefined && (typeof draft.faultTime !== 'string' || (draft.faultTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.faultTime)))) throw new Error('故障时间格式无效');
+  if (draft.faultTime !== undefined && (typeof draft.faultTime !== 'string' || (draft.faultTime && !faultTimePattern.test(draft.faultTime)))) throw new Error('故障时间格式无效');
 }
 
 function assertCurrent(task: Task, expectedStepId: string): { step: StepDefinition; record: StepRecord; index: number } {
@@ -98,7 +108,7 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
     if (!asset || !assignee) throw new Error('请选择有效的目标设备和执行人');
     const template = command.templateId ? state.templates.find(item => item.id === command.templateId) : state.template;
     if (!template) throw new Error('请选择有效的巡检模板');
-    if (template.assetIds && !template.assetIds.includes(command.assetId)) throw new Error('目标设备不属于所选巡检模板');
+    if (template.assetIds ? !template.assetIds.includes(asset.id) : asset.type !== 'cabinet') throw new Error('目标设备不属于所选巡检模板');
     if (template.source) {
       const schedule = command.schedule;
       if (!schedule || !/^\d{4}-\d{2}-\d{2}$/.test(schedule.date) || Number.isNaN(Date.parse(schedule.date)) || new Date(schedule.date).toISOString().slice(0, 10) !== schedule.date || !template.timeSlots?.includes(schedule.time) || !['白班', '夜班'].includes(schedule.shift)) throw new Error('请填写有效的巡检日期、时段和班次');

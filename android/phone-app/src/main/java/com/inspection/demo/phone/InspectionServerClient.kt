@@ -2,8 +2,6 @@ package com.inspection.demo.phone
 
 import com.google.gson.Gson
 import com.google.gson.JsonParser
-import com.inspection.demo.protocol.InspectionReport
-import com.inspection.demo.protocol.InspectionReportCodec
 import com.inspection.demo.protocol.PhotoIntegrity
 import com.inspection.demo.protocol.InspectionSyncEntry
 import com.inspection.demo.protocol.ReportSyncPolicy
@@ -14,14 +12,44 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 
+/**
+ * Only Room can supply a binding. Neither the wire task nor a legacy JSON queue can provide one.
+ * This digest ties a frozen local report to its issuing URL, not to a replaceable bearer token.
+ * It is an integrity check within the private store, not a server signature.
+ */
+internal object ReportOrigin {
+    fun issuer(endpoint: String): String? {
+        if (ReportSyncPolicy.endpointError(endpoint) != null) return null
+        val uri = runCatching { java.net.URI(endpoint) }.getOrNull() ?: return null
+        if (uri.host.isNullOrBlank() || uri.rawUserInfo != null || uri.rawQuery != null ||
+            uri.rawFragment != null || !uri.rawPath.endsWith("/reports")) return null
+        return PhotoIntegrity.sha256(endpoint.toByteArray())
+    }
+
+    fun binding(issuer: String, taskId: String, report: String): String =
+        PhotoIntegrity.sha256("$issuer\n$taskId\n$report".toByteArray())
+
+    fun matches(entry: InspectionSyncEntry, endpoint: String): Boolean {
+        val saved = entry.serverBinding ?: return false
+        val issuer = issuer(endpoint) ?: return false
+        return entry.reportId == entry.taskId && saved == binding(issuer, entry.taskId, entry.reportJson)
+    }
+
+    // The test-only cleartext call path is restricted to a literal loopback IP.
+    fun testLoopback(url: URL) = url.protocol == "http" && url.host == "127.0.0.1" &&
+        url.userInfo == null && url.query == null && url.ref == null
+}
+
 /** Server mode: keep evidence queued until JSON, every photo and final receipt succeed. */
 internal object InspectionServerClient {
     private val safeId = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     private const val MAX_PHOTO_BYTES = 10L * 1024 * 1024
 
     private fun reportEndpoint(endpoint: String, enforceHttps: Boolean): String {
-        if (enforceHttps) ReportSyncPolicy.endpointError(endpoint)?.let { error(it) }
         val url = URL(endpoint)
+        require(if (enforceHttps) ReportOrigin.issuer(endpoint) != null else ReportOrigin.testLoopback(url)) {
+            "请核对 HTTPS 报告地址"
+        }
         require(url.path.endsWith("/reports") && url.query == null && url.ref == null) {
             "服务器同步地址必须以 /api/inspection/reports 结尾且不带查询参数"
         }
@@ -37,6 +65,9 @@ internal object InspectionServerClient {
     ): ReportUploadResult = withContext(Dispatchers.IO) {
         val base = runCatching { reportEndpoint(endpoint, enforceHttps) }.getOrElse {
             return@withContext ReportUploadResult.PermanentFailure(it.message.orEmpty())
+        }
+        if (enforceHttps && (!ReportOrigin.matches(entry, base) || token.isBlank())) {
+            return@withContext ReportUploadResult.PermanentFailure("本地记录未获此服务的回传授权")
         }
         val report = runCatching { JsonParser.parseString(entry.reportJson).asJsonObject }.getOrElse {
             return@withContext ReportUploadResult.PermanentFailure("本地报告 JSON 无法解析")
@@ -70,14 +101,7 @@ internal object InspectionServerClient {
                 Triple(id, mime, file)
             }
         }.getOrElse { return@withContext ReportUploadResult.PermanentFailure(it.message ?: "本地照片元数据无效") }
-        val wire = if (report.has("mode")) runCatching {
-            val snapshot = Gson().fromJson(report, InspectionReport::class.java)
-            require(snapshot.status == "completed" && snapshot.taskId == entry.taskId)
-            entry.copy(reportJson = InspectionReportCodec.encodeForUpload(snapshot))
-        }.getOrElse {
-            return@withContext ReportUploadResult.PermanentFailure("本地报告字段不完整")
-        } else entry
-        val metadata = ReportUploadHttpClient.upload(base, token, wire, enforceHttps)
+        val metadata = ReportUploadHttpClient.upload(base, token, entry, enforceHttps)
         if (metadata !is ReportUploadResult.Success) return@withContext metadata
         for ((id, mime, file) in photos) {
             val result = request("$base/${entry.taskId}/photos/$id", token, "PUT", mime, file)

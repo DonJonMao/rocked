@@ -60,7 +60,16 @@ fun main() = runBlocking {
         }
         val report = InspectionReportBuilder.build(id, task, completed, photos, sample.generatedAt)
         check(report.status == "completed")
-        val entry = InspectionSyncEntry(id, id, InspectionReportCodec.encode(report), 1)
+        val json = InspectionReportCodec.encode(report)
+        val entry = InspectionSyncEntry(id, id, json, 1,
+            serverBinding = ReportOrigin.binding(checkNotNull(ReportOrigin.issuer(endpoint)), id, json))
+        if (id == "isolated-0") {
+            // These variants would be valid requests on the wire. Local provenance must stop them first.
+            for (blocked in listOf(entry.copy(serverBinding = null), entry.copy(reportJson = json + " "))) {
+                val result = InspectionServerClient.uploadBundle(endpoint, token, blocked, dir)
+                check(result is ReportUploadResult.PermanentFailure && "回传授权" in result.reason)
+            }
+        }
         repeat(if (photos.isEmpty()) 1 else 2) {
             val result = InspectionServerClient.uploadBundle(endpoint, token, entry, dir)
             check(result is ReportUploadResult.Success) { "$id: $result" }

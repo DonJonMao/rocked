@@ -26,6 +26,7 @@ data class InspectionReport(
     val shutdownStepCount: Int = steps.count { it.completion?.result == "shutdown" },
     val standbyStepCount: Int = steps.count { it.completion?.result == "standby" },
     val notApplicableStepCount: Int = steps.count { it.completion?.result == "not_applicable" },
+    val recheckOf: String? = null,
 )
 
 data class InspectionReportStep(
@@ -86,7 +87,7 @@ object InspectionReportCodec {
     /** v1 server uses extra="forbid". Local archives retain all extended fields. */
     fun encodeForUpload(report: InspectionReport): String {
         val wire = ProtocolCodec.json(report)
-        listOf("mode", "demo", "abnormalStepCount", "shutdownStepCount", "standbyStepCount", "notApplicableStepCount")
+        listOf("mode", "demo", "recheckOf", "abnormalStepCount", "shutdownStepCount", "standbyStepCount", "notApplicableStepCount")
             .forEach(wire::remove)
         wire.getAsJsonObject("schedule")?.remove("engineer")
         wire.getAsJsonArray("steps").forEach { it.asJsonObject.getAsJsonObject("completion")?.remove("requestId") }
