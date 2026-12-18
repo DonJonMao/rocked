@@ -78,7 +78,7 @@ class ProtocolCodecTest {
             schedule = InspectionSchedule("2026-11-05", "10:00", "常规班", engineer = "王工"),
         )
         val raw = ProtocolCodec.encode(
-            ProtocolEnvelope("task.dispatch", commandId = "cmd-1", taskId = "task-1", sentAt = "2026-11-05T09:30:00+08:00", payload = ProtocolCodec.json(payload)),
+            ProtocolEnvelope("task.dispatch", commandId = ProtocolCommandIds.dispatch("task-1"), taskId = "task-1", sentAt = "2026-11-05T09:30:00+08:00", payload = ProtocolCodec.json(payload)),
         )
         val decoded = ProtocolCodec.decode(raw)
         val restored = ProtocolCodec.payload(decoded, TaskDispatchPayload::class.java) as TaskDispatchPayload
@@ -144,7 +144,7 @@ class ProtocolCodecTest {
             note = "待复核",
             completedAt = "2026-11-05T09:35:30+08:00",
         )
-        val envelope = ProtocolEnvelope("step.complete", commandId = "cmd-2", taskId = "task-1", sentAt = "2026-11-05T09:35:00+08:00", payload = ProtocolCodec.json(payload))
+        val envelope = ProtocolEnvelope("step.complete", commandId = ProtocolCommandIds.stepComplete("task-1", "s2", 4), taskId = "task-1", sentAt = "2026-11-05T09:35:00+08:00", payload = ProtocolCodec.json(payload))
         val restored = ProtocolCodec.payload(ProtocolCodec.decode(ProtocolCodec.encode(envelope)), StepCompletePayload::class.java) as StepCompletePayload
         assertEquals("s2", restored.expectedStepId)
         assertEquals(4, restored.revision)
@@ -162,11 +162,12 @@ class ProtocolCodecTest {
             mimeType = "image/jpeg",
             width = 1280,
             height = 720,
-            sha256 = "abc123",
+            sha256 = "a".repeat(64),
+            sizeBytes = 64000,
         )
         val envelope = ProtocolEnvelope(
             "photo.upload",
-            commandId = "photo-cmd-1",
+            commandId = ProtocolCommandIds.photoUpload("photo-0001"),
             taskId = "task-1",
             sentAt = "2026-11-05T09:36:00+08:00",
             payload = ProtocolCodec.json(payload),
@@ -182,14 +183,14 @@ class ProtocolCodecTest {
         assertEquals("image/jpeg", restored.mimeType)
         assertEquals(1280, restored.width)
         assertEquals(720, restored.height)
-        assertEquals("abc123", restored.sha256)
+        assertEquals("a".repeat(64), restored.sha256)
     }
 
     @Test
     fun photoAckRoundTripPreservesTerminalRejectionReason() {
         val envelope = ProtocolEnvelope(
             type = "photo.ack",
-            commandId = "ack-photo-1",
+            commandId = ProtocolCommandIds.photoAck("photo-1", false),
             taskId = "task-1",
             sentAt = "2026-11-05T09:36:30+08:00",
             payload = ProtocolCodec.json(PhotoAckPayload("photo-1", accepted = false, reason = "照片无法解码")),
@@ -320,7 +321,7 @@ class ProtocolCodecTest {
     @Test
     fun stepCompleteDefaultsEvidenceCollectionsForMinimalMessage() {
         val raw = """
-            {"type":"step.complete","version":1,"messageId":"m1","commandId":"c1","taskId":"t1","sentAt":"2026-11-05T09:37:00+08:00","payload":{"expectedStepId":"s1","revision":1}}
+            {"type":"step.complete","version":1,"messageId":"m1","commandId":"complete-t1-s1-1","taskId":"t1","sentAt":"2026-11-05T09:37:00+08:00","payload":{"expectedStepId":"s1","revision":1}}
         """.trimIndent()
 
         val restored = ProtocolCodec.payload(ProtocolCodec.decode(raw), StepCompletePayload::class.java) as StepCompletePayload
@@ -340,7 +341,7 @@ class ProtocolCodecTest {
         )
         val envelope = ProtocolEnvelope(
             type = "step.draft",
-            commandId = "draft-1",
+            commandId = "draft-task-1-pressure-1-1234",
             taskId = "task-1",
             sentAt = "2026-11-05T09:37:00+08:00",
             payload = ProtocolCodec.json(payload),
@@ -360,7 +361,7 @@ class ProtocolCodecTest {
     fun dispatchDecodesBuilding4FieldsAndSourceWithoutNullCollections() {
         val raw = """
             {
-              "type":"task.dispatch","version":1,"messageId":"m1","commandId":"c1","taskId":"t1","sentAt":"2026-11-05T09:38:00+08:00",
+              "type":"task.dispatch","version":1,"messageId":"m1","commandId":"cmd-dispatch-t1","taskId":"t1","sentAt":"2026-11-05T09:38:00+08:00",
               "payload":{
                 "template":{"id":"chiller","name":"冷水机组巡检","version":1,"category":"暖通","source":{"file":"4号楼暖通巡检表2024.6.1.pdf","page":7,"section":"冷水机房"},"timeSlots":["10:00"]},
                 "asset":{"id":"chiller-1","code":"B4-CHILLER-1","name":"1#冷机","location":"4号楼地下机房"},
@@ -380,9 +381,7 @@ class ProtocolCodecTest {
         assertTrue(payload.steps.single().requirements.resultRequired)
     }
 
-    @Test
-    fun stepValidatorRejectsMissingEvidenceAndExclusiveBounds() {
-        val step = InspectionStep(
+    private fun pressureStep() = InspectionStep(
             id = "pressure",
             type = "photo_check",
             title = "冷凝压力",
@@ -391,11 +390,19 @@ class ProtocolCodecTest {
             fields = listOf(ReadingField("value-1", "冷凝压力", "number", unit = "kPa", max = 958.0, maxExclusive = true)),
         )
 
-        val errors = StepValidator.validate(step, "abnormal", mapOf("value-1" to "958"), null, emptyList())
-        assertEquals(3, errors.size)
-        assertTrue(errors.any { it.contains("异常") })
-        assertTrue(errors.any { it.contains("照片") })
-        assertTrue(errors.any { it.contains("超过") })
+    @Test
+    fun pressureAtExclusiveUpperBoundNeedsAbnormalButIsReportable() {
+        val values = mapOf("value-1" to "958")
+        val images = listOf("p1")
+        assertTrue(StepValidator.validate(pressureStep(), "normal", values, null, images).single().contains("不符合标准"))
+        assertTrue(StepValidator.validate(pressureStep(), "abnormal", values, "临界值", images).isEmpty())
+    }
+
+    @Test
+    fun pressureMissingReasonOrEvidenceProducesOnlyRelevantError() {
+        val values = mapOf("value-1" to "958")
+        assertTrue(StepValidator.validate(pressureStep(), "abnormal", values, null, listOf("p1")).single().contains("说明"))
+        assertTrue(StepValidator.validate(pressureStep(), "abnormal", values, "临界值", emptyList()).single().contains("照片"))
     }
 
     @Test
@@ -408,7 +415,7 @@ class ProtocolCodecTest {
             requirements = StepRequirements(resultRequired = true, abnormalNoteRequired = true),
         )
 
-        val errors = StepValidator.validate(step, "standby", emptyMap(), "", emptyList())
+        val errors = StepValidator.validate(step, "standby", emptyMap(), "", emptyList(), template = InspectionTemplate("t", "机房", 1, "电气"))
 
         assertEquals(listOf("停机/待机/不涉及需要填写状态原因"), errors)
     }
@@ -424,7 +431,7 @@ class ProtocolCodecTest {
             fields = listOf(ReadingField("temp", "温度", "number", unit = "℃")),
         )
 
-        assertTrue(StepValidator.validate(step, "standby", emptyMap(), "设备待机", emptyList()).isEmpty())
+        assertTrue(StepValidator.validate(step, "standby", emptyMap(), "设备待机", emptyList(), template = InspectionTemplate("t", "机房", 1, "电气")).isEmpty())
     }
 
     @Test
@@ -465,8 +472,8 @@ class ProtocolCodecTest {
     @Test
     fun stepValidatorChecksOptionalFaultTimeFormat() {
         val step = InspectionStep("s1", "reading", "异常", "记录", StepRequirements())
-        assertTrue(StepValidator.validate(step, "abnormal", emptyMap(), null, emptyList(), "09:30").isEmpty())
-        assertTrue(StepValidator.validate(step, "abnormal", emptyMap(), null, emptyList(), "9:30").any { it.contains("HH:mm") })
+        assertTrue(StepValidator.validate(step, "abnormal", emptyMap(), "说明", emptyList(), "09:30").isEmpty())
+        assertTrue(StepValidator.validate(step, "abnormal", emptyMap(), "说明", emptyList(), "9:30").any { it.contains("HH:mm") })
     }
 
     @Test
@@ -480,7 +487,7 @@ class ProtocolCodecTest {
             listOf(first, second),
         )
         val outOfOrder = StepCompletePayload("s2", 1)
-        val duplicate = StepCompletePayload("s1", 2)
+        val duplicate = StepCompletePayload("s1", 1)
         val unknown = StepCompletePayload("missing", 1)
 
         assertTrue(!TaskGuard.acceptsStepCompletion(task, outOfOrder, emptySet()))

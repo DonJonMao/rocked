@@ -106,7 +106,7 @@ function TaskManager({ state, task, selectedTemplate, onTemplate, busy, onEdit, 
   const shownAssigneeId = active?.assigneeSnapshot.id ?? assigneeId;
   return <section className="card manager" aria-labelledby="manager-title">
     <div className="section-title"><span className="section-icon"><ClipboardCheck size={18} /></span><h2 id="manager-title">任务管理</h2><span className="section-kicker">管理端</span></div>
-    <div className={dispatchTemplate.source ? "manager-form catalog-manager" : "manager-form"}><label className="field">巡检模板<TemplateSelect templates={state.templates} value={dispatchTemplate.id} disabled={!!active} onChange={id => { onTemplate(id); setSlot(''); }}/></label><button className="inline-link edit-link" onClick={onEdit}><Settings2 size={13} />编辑流程模板<ChevronRight size={13} /></button>
+    <div className={dispatchTemplate.source ? "manager-form catalog-manager" : "manager-form"}><label className="field">巡检模板<TemplateSelect templates={state.templates} value={dispatchTemplate.id} disabled={!!active} onChange={id => { onTemplate(id); setSlot(''); setEngineer(''); }}/></label><button className="inline-link edit-link" onClick={onEdit}><Settings2 size={13} />编辑流程模板<ChevronRight size={13} /></button>
       <label className="field">目标设备<select aria-label="目标设备" value={shownAssetId} disabled={!!active} onChange={event => setAssetId(event.target.value)}>{availableAssets.map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}</select></label>
       <p className="field-hint"><MapPin size={13} />{state.assets.find(asset => asset.id === shownAssetId)?.location}</p>
       <label className="field">执行人<select aria-label="执行人" value={shownAssigneeId} disabled={!!active} onChange={event => setAssigneeId(event.target.value)}>{state.assignees.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}</select></label>
@@ -125,10 +125,14 @@ function TaskManager({ state, task, selectedTemplate, onTemplate, busy, onEdit, 
 }
 
 interface GlassesProps { task?: Task; state: AppState; busy: boolean; execute: (command: Command) => Promise<AppState>; onRun: (action: () => Promise<unknown>, success?: string) => Promise<void>; onCapture: (task: Task, step: StepDefinition) => void; onPhoto: (photo: EvidencePhoto) => void; onReport: (id: string) => void }
+function visibleDraft(draft: Draft): Draft {
+  return draft.result === 'abnormal' ? draft : { ...draft, faultTime: undefined };
+}
+
 function GlassesPanel({ task, state, busy, execute, onRun, onCapture, onPhoto, onReport }: GlassesProps) {
   const record = task?.stepRecords.find(record => record.stepId === task.currentStepId);
   const step = task?.templateSnapshot.steps.find(step => step.id === task.currentStepId);
-  const [draft, setDraft] = useState<Draft>(record?.draft ?? {});
+  const [draft, setDraft] = useState<Draft>(() => visibleDraft(record?.draft ?? {}));
   const [validation, setValidation] = useState('');
   const [draftError, setDraftError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -139,9 +143,10 @@ function GlassesPanel({ task, state, busy, execute, onRun, onCapture, onPhoto, o
   const stepId = step?.id;
   useEffect(() => { executionRef.current?.scrollTo({ top: 0 }); }, [stepId, task?.status]);
   useEffect(() => { if (validation || draftError) validationRef.current?.scrollIntoView({ block: 'nearest' }); }, [validation, draftError]);
-  useEffect(() => { const next = task?.stepRecords.find(record => record.stepId === stepId)?.draft ?? {}; setDraft(next); draftRef.current = next; setValidation(''); setDraftError(''); }, [task?.id, stepId]); // eslint-disable-line react-hooks/exhaustive-deps
-  function saveDraft(next: Draft) {
+  useEffect(() => { const next = visibleDraft(task?.stepRecords.find(record => record.stepId === stepId)?.draft ?? {}); setDraft(next); draftRef.current = next; setValidation(''); setDraftError(''); }, [task?.id, stepId]); // eslint-disable-line react-hooks/exhaustive-deps
+  function saveDraft(value: Draft) {
     if (!task || !step) return;
+    const next = visibleDraft(value);
     setDraft(next); draftRef.current = next; setDraftError(''); setValidation('');
     void execute({ type: 'draft', taskId: task.id, expectedStepId: step.id, commandId: commandId(), draft: next }).catch((cause: Error) => setDraftError(cause.message));
   }

@@ -1,8 +1,6 @@
 package com.inspection.demo.protocol
 
-import com.google.gson.Gson
 import com.google.gson.JsonObject
-import kotlin.math.floor
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -55,7 +53,12 @@ class ProtocolReplayLedger(
 
     private fun keysFor(envelope: ProtocolEnvelope): List<String> = buildList {
         envelope.commandId?.trim()?.takeIf { it.isNotEmpty() }?.let {
-            add("command|${envelope.taskId.orEmpty()}|${envelope.type}|$it")
+            // v1 command ids and revisions identify a *step*. An edited,
+            // previously rejected submission has its own durable identity.
+            val submission = if (envelope.type in setOf("step.ack", "step.complete")) {
+                envelope.payload.get("requestId")?.asString?.let { id -> "|request|$id" }.orEmpty()
+            } else ""
+            add("command|${envelope.taskId.orEmpty()}|${envelope.type}|$it$submission")
         }
         envelope.messageId.trim().takeIf { it.isNotEmpty() }?.let {
             add("message|$it")
@@ -127,6 +130,8 @@ data class TaskDispatchPayload(
     val assignee: InspectionAssignee,
     val steps: List<InspectionStep>,
     val schedule: InspectionSchedule? = null,
+    /** Missing in v1 snapshots. Only a verified site catalog may explicitly opt out of demo mode. */
+    val demo: Boolean? = null,
 )
 
 data class InspectionSchedule(
@@ -147,6 +152,7 @@ data class StepCompletePayload(
     val confirmed: Boolean = false,
     val faultTime: String? = null,
     val completedAt: String? = null,
+    val requestId: String? = null,
 )
 
 /** A resumable, non-committing copy of the current step values. */
@@ -165,6 +171,7 @@ data class StepDraftPayload(
 data class TaskAckPayload(
     val accepted: Boolean,
     val reason: String? = null,
+    val retryable: Boolean = false,
 )
 
 data class StepAckPayload(
@@ -172,12 +179,14 @@ data class StepAckPayload(
     val revision: Int,
     val accepted: Boolean,
     val reason: String? = null,
+    val requestId: String? = null,
 )
 
 data class PhotoAckPayload(
     val photoId: String,
     val accepted: Boolean,
     val reason: String? = null,
+    val retryable: Boolean = false,
 )
 
 data class TaskCompletePayload(
@@ -274,8 +283,18 @@ object PhotoIntegrity {
 }
 
 object StepValidator {
-    private val allowedResults = setOf("normal", "abnormal", "shutdown", "standby", "not_applicable")
+    private val basic = listOf("normal", "abnormal")
+    private val electrical = basic + listOf("shutdown", "standby")
+    private val hvac = electrical + "not_applicable"
     private val inactiveResults = setOf("shutdown", "standby", "not_applicable")
+    private val decimal = Regex("""[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?""")
+    val timePattern = Regex("""(?:[01][0-9]|2[0-3]):[0-5][0-9]""")
+
+    fun allowedResults(template: InspectionTemplate): List<String> = when (template.category) {
+        "暖通" -> hvac
+        "电气" -> electrical
+        else -> basic
+    }
 
     fun validate(
         step: InspectionStep,
@@ -284,48 +303,41 @@ object StepValidator {
         note: String?,
         photoIds: List<String>,
         faultTime: String? = null,
+        template: InspectionTemplate? = null,
     ): List<String> {
         val errors = mutableListOf<String>()
         if (step.requirements.resultRequired && result.isNullOrBlank()) {
             errors += "请选择检查结果"
+        } else if (result != null && result !in (template?.let(::allowedResults) ?: basic)) {
+            errors += "该模板不支持此检查状态"
         }
-        if (!result.isNullOrBlank() && result !in allowedResults) {
-            errors += "检查结果无效"
-        }
-        if (step.requirements.abnormalNoteRequired && result in setOf("abnormal", "shutdown", "standby", "not_applicable") && note.isNullOrBlank()) {
-            errors += if (result == "abnormal") "异常结果需要填写说明" else "停机/待机/不涉及需要填写状态原因"
-        }
-        if (photoIds.size < step.requirements.minPhotos) {
-            errors += "至少需要 ${step.requirements.minPhotos} 张照片"
-        }
-        if (!faultTime.isNullOrBlank() && !Regex("^([01]\\d|2[0-3]):[0-5]\\d$").matches(faultTime.trim())) {
-            errors += "故障发现时间格式应为 HH:mm"
+        if (result == "abnormal" && note.isNullOrBlank()) errors += "异常结果需要填写说明"
+        if (result in inactiveResults && note.isNullOrBlank()) errors += "停机/待机/不涉及需要填写状态原因"
+        if (photoIds.size < step.requirements.minPhotos) errors += "至少需要 ${step.requirements.minPhotos} 张照片"
+        if (!faultTime.isNullOrEmpty() && (result != "abnormal" || !timePattern.matches(faultTime))) {
+            errors += "仅异常项可填故障发现时间，格式应为 HH:mm"
         }
         errors += validateReadingKeys(step, readings)
-        // The Web workflow treats shutdown/standby/not-applicable as a valid
-        // state where numeric readings are intentionally not required.
-        if (result !in inactiveResults) step.fields.forEach { field ->
-            val raw = readings[field.id].orEmpty().trim()
-            if (raw.isEmpty()) {
-                errors += "请填写：${field.label}"
-                return@forEach
+        // Shutdown, standby and N/A keep any previous raw readings without requiring them.
+        if (result in inactiveResults) return errors
+        step.fields.forEach { field ->
+            val raw = readings[field.id].orEmpty()
+            val input = raw.trim()
+            val value = if (field.kind == "number" && decimal.matches(input)) input.toDoubleOrNull() else null
+            val invalid = when {
+                input.isEmpty() -> "请填写：${field.label}"
+                field.kind == "select" && raw !in field.options -> "${field.label}不在选项范围内"
+                field.kind == "number" && (value == null || !value.isFinite()) -> "${field.label}必须为有效数字"
+                else -> null
             }
-            when (field.kind) {
-                "select" -> if (field.options.isNotEmpty() && raw !in field.options) {
-                    errors += "${field.label}不在选项范围内"
-                }
-                "number" -> {
-                    val value = raw.toDoubleOrNull()
-                    if (value == null) {
-                        errors += "${field.label}必须是数字"
-                    } else {
-                        if (field.min != null && (if (field.minExclusive) value <= field.min else value < field.min)) {
-                            errors += "${field.label}低于下限"
-                        }
-                        if (field.max != null && (if (field.maxExclusive) value >= field.max else value > field.max)) {
-                            errors += "${field.label}超过上限"
-                        }
-                    }
+            // A valid measurement outside the specified range is reportable.
+            // A malformed measurement is never reportable, even with an explanation.
+            if (invalid != null) errors += invalid
+            else if (result != "abnormal") {
+                val below = value != null && field.min != null && (if (field.minExclusive) value <= field.min else value < field.min)
+                val above = value != null && field.max != null && (if (field.maxExclusive) value >= field.max else value > field.max)
+                if (below || above || field.expected != null && raw != field.expected) {
+                    errors += "${field.label}不符合标准，请登记异常并说明"
                 }
             }
         }
@@ -344,14 +356,37 @@ object StepValidator {
     }
 }
 
+/** Characters offered by the manual editor, including GB2312 level-one Hanzi. */
+object ManualAssetCode {
+    const val maximumLength = 256
+    const val symbols = "-_./:+# ，。℃%"
+    fun supports(code: String): Boolean = code.length in 1..maximumLength && code.all { c ->
+        c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c in symbols || isLevelOne(c)
+    }
+
+    private fun isLevelOne(c: Char): Boolean {
+        val gb = charset("GB2312")
+        val raw = c.toString().toByteArray(gb)
+        if (raw.size != 2 || String(raw, gb) != c.toString()) return false
+        val row = (raw[0].toInt() and 255) - 160
+        val column = (raw[1].toInt() and 255) - 160
+        return row in 16..55 && column in 1..94 && (row < 55 || column <= 89)
+    }
+}
+
 object TaskGuard {
+    private val identifier = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+    private val cabinetTemplates = setOf("template-cabinet-inspection", "demo-cabinet")
+
+    private fun validIds(ids: List<String>): Boolean = ids.all(identifier::matches) && ids.distinct().size == ids.size
+
     /** Identity checks shared by file import and direct Glass3 delivery. */
     fun validateDispatchEnvelope(envelope: ProtocolEnvelope): List<String> {
         val errors = mutableListOf<String>()
         if (envelope.type != "task.dispatch") errors += "消息类型必须是 task.dispatch"
         if (envelope.version != 1) errors += "不支持的 task.dispatch 协议版本：${envelope.version}"
         if (envelope.commandId.isNullOrBlank()) errors += "task.dispatch 缺少 commandId"
-        if (envelope.taskId.isNullOrBlank()) errors += "task.dispatch 缺少 taskId"
+        if (!identifier.matches(envelope.taskId.orEmpty())) errors += "task.dispatch 缺少或不支持此 taskId"
         if (!envelope.commandId.isNullOrBlank() && !envelope.taskId.isNullOrBlank() &&
             envelope.commandId != ProtocolCommandIds.dispatch(envelope.taskId.trim())) {
             errors += "task.dispatch commandId 与 taskId 不匹配"
@@ -361,15 +396,28 @@ object TaskGuard {
 
     fun validateDispatch(task: TaskDispatchPayload): List<String> {
         val errors = mutableListOf<String>()
-        if (task.template.id.isBlank() || task.template.name.isBlank() || task.template.version < 1) {
+        if (!identifier.matches(task.template.id) || task.template.name.isBlank() || task.template.version < 1) {
             errors += "任务模板信息不完整"
         }
-        if (task.asset.id.isBlank() || task.asset.code.isBlank() || task.asset.name.isBlank()) {
+        if (!identifier.matches(task.asset.id) || task.asset.code.isBlank() || task.asset.code.trim() != task.asset.code || task.asset.name.isBlank() || task.asset.location.isBlank()) {
             errors += "巡检设备信息不完整"
+        } else if (!ManualAssetCode.supports(task.asset.code)) {
+            errors += "资产码过长或含镜腿无法输入的字符，请核对台账"
         }
-        if (task.assignee.id.isBlank() || task.assignee.name.isBlank()) {
+        if (!identifier.matches(task.assignee.id) || task.assignee.name.isBlank()) {
             errors += "执行人信息不完整"
         }
+        val template = task.template
+        template.source?.let {
+            if (it.file.isBlank() || it.section.isBlank() || it.page < 1) errors += "源表信息不完整"
+            if (template.category !in setOf("电气", "暖通")) errors += "不支持的源表类别"
+            if (template.assetIds.isEmpty() || template.timeSlots.isEmpty()) errors += "源表缺少设备或巡检时段"
+            if (task.schedule == null) errors += "请指定巡检日期、时段及班次"
+        }
+        if (template.id in cabinetTemplates && template.category != null) errors += "机柜模板类别无效"
+        if (!validIds(template.assetIds)) errors += "模板设备编号无效或重复"
+        if (template.timeSlots.any { !StepValidator.timePattern.matches(it) } ||
+            template.timeSlots.distinct().size != template.timeSlots.size) errors += "模板时段无效或重复"
         if (task.template.assetIds.isNotEmpty() && task.asset.id !in task.template.assetIds) {
             errors += "巡检设备不属于所选模板"
         }
@@ -379,17 +427,18 @@ object TaskGuard {
                 schedule.date.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))
             }.getOrDefault(false)
             if (!validDate) errors += "巡检日期无效"
-            if (schedule.timeSlot.isBlank()) errors += "巡检时段不能为空"
+            if (!StepValidator.timePattern.matches(schedule.timeSlot)) errors += "巡检时段格式应为 HH:mm"
             if (task.template.timeSlots.isNotEmpty() && schedule.timeSlot !in task.template.timeSlots) {
                 errors += "巡检时段不属于所选模板"
             }
-            if (schedule.shift?.isBlank() == true) errors += "班次不能为空"
+            if (schedule.shift !in setOf("白班", "夜班")) errors += "班次须为白班或夜班"
+            if (!schedule.engineer.isNullOrBlank() && template.source?.page != 1) errors += "本表没有值班工程师栏"
         }
         if (task.steps.isEmpty()) {
             errors += "任务没有检查步骤"
         }
         val stepIds = task.steps.map { it.id }
-        if (stepIds.any(String::isBlank) || stepIds.size != stepIds.toSet().size) {
+        if (!validIds(stepIds)) {
             errors += "检查步骤编号为空或重复"
         }
         if (task.steps.size < 3) errors += "检查步骤至少需要设备确认、检查项和提交记录"
@@ -400,9 +449,15 @@ object TaskGuard {
         }
         task.steps.forEach { step ->
             if (step.type.isBlank() || step.title.isBlank() || step.instruction.isBlank()) errors += "检查步骤信息不完整：${step.id}"
+            if (step.type != "photo_check" && step.fields.isNotEmpty()) {
+                errors += "设备核验和提交记录不能要求填写读数"
+            }
+            if (step.type == "photo_check" && template.id in cabinetTemplates && step.requirements.minPhotos < 1) {
+                errors += "旧机柜检查项至少需要一张照片"
+            }
             if (step.requirements.minPhotos < 0) errors += "照片数量要求无效：${step.id}"
             val fieldIds = step.fields.map { it.id }
-            if (fieldIds.any(String::isBlank) || fieldIds.size != fieldIds.toSet().size) {
+            if (!validIds(fieldIds)) {
                 errors += "检查字段编号为空或重复：${step.id}"
             }
             step.fields.forEach { field ->
@@ -410,8 +465,19 @@ object TaskGuard {
                     errors += "检查字段类型无效：${field.id}"
                 }
                 if (field.label.isBlank()) errors += "检查字段名称不能为空：${field.id}"
-                if (field.kind == "select" && field.options.isEmpty()) errors += "选择字段没有可用选项：${field.id}"
-                if (field.min != null && field.max != null && field.min > field.max) errors += "检查字段范围无效：${field.id}"
+                if (field.kind == "select") {
+                    if (field.options.isEmpty() || field.options.any(String::isBlank) || field.options.distinct().size != field.options.size ||
+                        field.expected != null && field.expected !in field.options) errors += "选择字段选项或期望值无效：${field.id}"
+                } else if (field.options.isNotEmpty() || field.expected != null) {
+                    errors += "非选择字段不能指定选项或期望值：${field.id}"
+                }
+                if (field.kind != "number" && (field.min != null || field.max != null) ||
+                    field.minExclusive && field.min == null || field.maxExclusive && field.max == null ||
+                    field.min?.isFinite() == false || field.max?.isFinite() == false ||
+                    field.min != null && field.max != null && (field.min > field.max ||
+                        field.min == field.max && (field.minExclusive || field.maxExclusive))) {
+                    errors += "检查字段范围无效：${field.id}"
+                }
             }
         }
         return errors
@@ -452,8 +518,8 @@ object TaskGuard {
         if (existing != null && existing != metadata) {
             return listOf("照片编号对应的元数据不一致")
         }
-        if (metadata.stepId in completedStepIds && existing == null) {
-            return listOf("已完成步骤不接受新照片")
+        if (existing == null && task.steps.firstOrNull { it.id !in completedStepIds }?.id != metadata.stepId) {
+            return listOf("只有当前步骤可以新增照片")
         }
         return emptyList()
     }
@@ -463,7 +529,7 @@ object TaskGuard {
         draft: StepDraftPayload,
         completedStepIds: Set<String>,
     ): Boolean {
-        if (draft.revision < 1 || task.steps.none { it.id == draft.expectedStepId }) return false
+        if (draft.revision < 1 || task.steps.getOrNull(draft.revision - 1)?.id != draft.expectedStepId) return false
         if (draft.expectedStepId in completedStepIds) return true
         return task.steps.firstOrNull { it.id !in completedStepIds }?.id == draft.expectedStepId
     }
@@ -486,10 +552,9 @@ object TaskGuard {
         completion: StepCompletePayload,
         completedStepIds: Set<String>,
     ): Boolean {
-        if (completion.revision < 1 || task.steps.none { it.id == completion.expectedStepId }) return false
+        if (completion.revision < 1 || task.steps.getOrNull(completion.revision - 1)?.id != completion.expectedStepId) return false
+        if (completedStepIds != task.steps.take(completedStepIds.size).map { it.id }.toSet()) return false
         if (completion.expectedStepId in completedStepIds) return true
-        val expectedIndex = task.steps.indexOfFirst { it.id == completion.expectedStepId }
-        if (completion.revision != expectedIndex + 1) return false
         return task.steps.firstOrNull { it.id !in completedStepIds }?.id == completion.expectedStepId
     }
 
@@ -509,13 +574,20 @@ object TaskGuard {
         // duplicated sender cannot get a positive ACK for data that was not
         // actually stored.
         if (completion.expectedStepId in completedStepIds) {
-            return if (existingCompletion == null || existingCompletion == completion) {
+            return if (existingCompletion == completion) {
                 emptyList()
             } else {
                 listOf("重复步骤提交内容不一致")
             }
         }
         val step = task.steps.first { it.id == completion.expectedStepId }
+        if (step.type in setOf("asset_check", "review_submit") && !step.requirements.resultRequired &&
+            (completion.result != null || !completion.faultTime.isNullOrEmpty())) {
+            return listOf("本步未配置检查结果")
+        }
+        if (step.type == "photo_check" && completion.requestId != null && !completion.confirmed) {
+            return listOf("请明确完成本检查项")
+        }
         if (step.type == "asset_check") {
             if (completion.assetCode?.trim() != task.asset.code) {
                 return listOf("资产码不匹配，请核对目标设备 ${task.asset.name}（${task.asset.code}）")
@@ -545,175 +617,7 @@ object TaskGuard {
             completion.note,
             completion.photoIds,
             completion.faultTime,
+            task.template,
         )
     }
-}
-
-object ProtocolCodec {
-    private val gson = Gson()
-
-    fun encode(envelope: ProtocolEnvelope): String = gson.toJson(envelope)
-
-    fun decode(raw: String): ProtocolEnvelope = gson.fromJson(raw, ProtocolEnvelope::class.java)
-
-    fun payload(envelope: ProtocolEnvelope, type: Class<out Any>): Any {
-        // Gson allocates Kotlin data classes without calling their constructors, so
-        // Kotlin default arguments are not applied to omitted JSON properties.
-        // Normalize the optional evidence fields used by retry/legacy messages.
-        if (type == StepCompletePayload::class.java || type == StepDraftPayload::class.java) {
-            val json = envelope.payload
-            val readings = json.getAsJsonObject("readings")?.entrySet()
-                ?.associate { it.key to it.value.asString }
-                ?: emptyMap()
-            val photoIds = json.getAsJsonArray("photoIds")?.map { it.asString } ?: emptyList()
-            val expectedStepId = json.get("expectedStepId")?.asString.orEmpty()
-            val revision = json.get("revision")?.asInt ?: 1
-            val result = json.get("result")?.takeUnless { it.isJsonNull }?.asString
-            val note = json.get("note")?.takeUnless { it.isJsonNull }?.asString
-            val assetCode = json.get("assetCode")?.takeUnless { it.isJsonNull }?.asString
-            val confirmed = json.get("confirmed")?.takeUnless { it.isJsonNull }?.asBoolean ?: false
-            val faultTime = json.get("faultTime")?.takeUnless { it.isJsonNull }?.asString
-            val completedAt = json.get("completedAt")?.takeUnless { it.isJsonNull }?.asString
-            return if (type == StepDraftPayload::class.java) {
-                StepDraftPayload(expectedStepId, revision, result, readings, note, photoIds, assetCode, confirmed, faultTime)
-            } else {
-                StepCompletePayload(expectedStepId, revision, result, readings, note, photoIds, assetCode, confirmed, faultTime, completedAt)
-            }
-        }
-        if (type == PhotoUploadPayload::class.java) {
-            val json = envelope.payload
-            return PhotoUploadPayload(
-                photoId = json.get("photoId")?.asString.orEmpty(),
-                stepId = json.get("stepId")?.asString.orEmpty(),
-                fileName = json.get("fileName")?.asString.orEmpty(),
-                mimeType = json.get("mimeType")?.asString.orEmpty(),
-                width = json.get("width")?.asInt ?: 0,
-                height = json.get("height")?.asInt ?: 0,
-                sha256 = json.get("sha256")?.takeUnless { it.isJsonNull }?.asString,
-                sizeBytes = json.get("sizeBytes")?.asLong ?: 0L,
-            )
-        }
-        if (type == TaskCompletePayload::class.java) {
-            val accepted = envelope.payload.get("accepted")
-            check(accepted != null && accepted.isJsonPrimitive && accepted.asJsonPrimitive.isBoolean) {
-                "task.complete payload 缺少 accepted 布尔值"
-            }
-            return TaskCompletePayload(
-                accepted = accepted.asBoolean,
-                reason = envelope.payload.get("reason")?.takeUnless { it.isJsonNull }?.asString,
-            )
-        }
-        if (type == DeviceHeartbeatPayload::class.java) {
-            val json = envelope.payload
-            val appVersion = json.get("appVersion")
-            val connection = json.get("connection")
-            val battery = json.get("batteryPercent")
-            check(appVersion != null && appVersion.isJsonPrimitive && appVersion.asJsonPrimitive.isString && appVersion.asString.isNotBlank()) {
-                "device.heartbeat payload 缺少 appVersion"
-            }
-            check(connection != null && connection.isJsonPrimitive && connection.asJsonPrimitive.isString && connection.asString in setOf("disconnected", "bluetooth", "p2p", "ready")) {
-                "device.heartbeat payload connection 无效"
-            }
-            check(battery != null && battery.isJsonPrimitive && battery.asJsonPrimitive.isNumber) {
-                "device.heartbeat payload 缺少 batteryPercent 数值"
-            }
-            val batteryValue = battery.asDouble
-            check(batteryValue.isFinite() && floor(batteryValue) == batteryValue) {
-                "device.heartbeat payload batteryPercent 必须是整数"
-            }
-            val batteryPercent = batteryValue.toInt()
-            check(batteryPercent in 0..100) { "device.heartbeat payload batteryPercent 超出范围" }
-            return DeviceHeartbeatPayload(appVersion.asString, connection.asString, batteryPercent)
-        }
-        if (type == TaskDispatchPayload::class.java) {
-            return decodeTaskDispatch(envelope.payload)
-        }
-        return gson.fromJson(envelope.payload, type)
-    }
-
-    private fun decodeTaskDispatch(json: JsonObject): TaskDispatchPayload {
-        val templateJson = json.getAsJsonObject("template")
-        val sourceJson = templateJson?.getAsJsonObject("source")
-        val template = InspectionTemplate(
-            id = templateJson?.get("id")?.asString.orEmpty(),
-            name = templateJson?.get("name")?.asString.orEmpty(),
-            version = templateJson?.get("version")?.asInt ?: 1,
-            category = templateJson?.get("category")?.asString,
-            description = templateJson?.get("description")?.asString,
-            source = sourceJson?.let {
-                InspectionSource(
-                    file = it.get("file")?.asString.orEmpty(),
-                    page = it.get("page")?.asInt ?: 0,
-                    section = it.get("section")?.asString.orEmpty(),
-                )
-            },
-            assetIds = templateJson?.getAsJsonArray("assetIds")?.map { it.asString } ?: emptyList(),
-            timeSlots = templateJson?.getAsJsonArray("timeSlots")?.map { it.asString } ?: emptyList(),
-        )
-        val assetJson = json.getAsJsonObject("asset") ?: JsonObject()
-        val assigneeJson = json.getAsJsonObject("assignee") ?: JsonObject()
-        val scheduleJson = json.getAsJsonObject("schedule")
-        val engineer = scheduleJson?.get("engineer")?.let {
-            check(it.isJsonPrimitive && it.asJsonPrimitive.isString) {
-                "task.dispatch payload schedule.engineer 必须为字符串"
-            }
-            it.asString
-        }
-        val steps = json.getAsJsonArray("steps")?.map { rawStep ->
-            val stepJson = rawStep.asJsonObject
-            val reqJson = stepJson.getAsJsonObject("requirements")
-            val fields = stepJson.getAsJsonArray("fields")?.map { rawField ->
-                val fieldJson = rawField.asJsonObject
-                ReadingField(
-                    id = fieldJson.get("id")?.asString.orEmpty(),
-                    label = fieldJson.get("label")?.asString.orEmpty(),
-                    kind = fieldJson.get("kind")?.asString ?: "text",
-                    unit = fieldJson.get("unit")?.takeUnless { it.isJsonNull }?.asString,
-                    options = fieldJson.getAsJsonArray("options")?.map { it.asString } ?: emptyList(),
-                    expected = fieldJson.get("expected")?.takeUnless { it.isJsonNull }?.asString,
-                    min = fieldJson.get("min")?.takeUnless { it.isJsonNull }?.asDouble,
-                    max = fieldJson.get("max")?.takeUnless { it.isJsonNull }?.asDouble,
-                    minExclusive = fieldJson.get("minExclusive")?.asBoolean ?: false,
-                    maxExclusive = fieldJson.get("maxExclusive")?.asBoolean ?: false,
-                )
-            } ?: emptyList()
-            InspectionStep(
-                id = stepJson.get("id")?.asString.orEmpty(),
-                type = stepJson.get("type")?.asString.orEmpty(),
-                title = stepJson.get("title")?.asString.orEmpty(),
-                instruction = stepJson.get("instruction")?.asString.orEmpty(),
-                requirements = StepRequirements(
-                    minPhotos = reqJson?.get("minPhotos")?.asInt ?: 0,
-                    resultRequired = reqJson?.get("resultRequired")?.asBoolean ?: false,
-                    abnormalNoteRequired = reqJson?.get("abnormalNoteRequired")?.asBoolean ?: false,
-                    confirmationRequired = reqJson?.get("confirmationRequired")?.asBoolean ?: true,
-                ),
-                fields = fields,
-            )
-        } ?: emptyList()
-        return TaskDispatchPayload(
-            template = template,
-            asset = InspectionAsset(
-                id = assetJson.get("id")?.asString.orEmpty(),
-                code = assetJson.get("code")?.asString.orEmpty(),
-                name = assetJson.get("name")?.asString.orEmpty(),
-                location = assetJson.get("location")?.asString.orEmpty(),
-            ),
-            assignee = InspectionAssignee(
-                id = assigneeJson.get("id")?.asString.orEmpty(),
-                name = assigneeJson.get("name")?.asString.orEmpty(),
-            ),
-            steps = steps,
-            schedule = scheduleJson?.let {
-                InspectionSchedule(
-                    date = it.get("date")?.asString.orEmpty(),
-                    timeSlot = it.get("timeSlot")?.asString.orEmpty(),
-                    shift = it.get("shift")?.takeUnless { value -> value.isJsonNull }?.asString,
-                    engineer = engineer,
-                )
-            },
-        )
-    }
-
-    fun json(value: Any): JsonObject = gson.toJsonTree(value).asJsonObject
 }

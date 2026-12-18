@@ -1,0 +1,11 @@
+{
+  "type": "task.ack",
+  "version": 1,
+  "messageId": "msg-task-ack",
+  "commandId": "ack-task-building4-0001-accepted",
+  "taskId": "task-building4-0001",
+  "sentAt": "2026-11-05T09:30:10+08:00",
+  "payload": {
+    "accepted": true
+  }
+}

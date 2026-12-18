@@ -2,16 +2,15 @@ package com.inspection.demo.glass
 
 import android.content.Context
 import android.os.BatteryManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import com.inspection.demo.protocol.DeviceHeartbeatPayload
 import com.inspection.demo.protocol.ProtocolCodec
 import com.inspection.demo.protocol.ProtocolEnvelope
 import com.inspection.demo.protocol.PhotoAckPayload
 import com.inspection.demo.protocol.ProtocolCommandIds
-import com.inspection.demo.protocol.ProtocolReplayLedger
+import com.inspection.demo.protocol.PhotoUploadPayload
+import com.inspection.demo.protocol.TaskAckPayload
 import com.inspection.demo.protocol.StepAckPayload
 import com.inspection.demo.protocol.StepCompletePayload
 import com.inspection.demo.protocol.StepDraftPayload
@@ -25,32 +24,37 @@ import com.rokid.security.system.server.wifip2p.callback.IResultCallback as P2pR
 class RokidGlassTransport(private val context: Context) {
     companion object {
         private const val DEFAULT_CLIENT_ID = "InspectionGlass"
-        private const val KEY_REPLAY_KEYS = "keys"
         private const val HEARTBEAT_INTERVAL_MS = 30_000L
     }
 
     var onStatus: (String) -> Unit = {}
     var onDispatch: (ProtocolEnvelope) -> Unit = {}
-    /** Return true only after the caller has durably applied the ACK. */
-    var onStepAck: (String, StepAckPayload) -> Boolean = { _, _ -> true }
-    var onPhotoAck: (String, PhotoAckPayload) -> Boolean = { _, _ -> true }
-    /** Return true only after the caller has durably applied task completion. */
-    var onTaskComplete: (String, TaskCompletePayload) -> Boolean = { _, _ -> true }
+    var onStepAck: (String, StepAckPayload) -> Unit = { _, _ -> }
+    var onPhotoAck: (String, PhotoAckPayload) -> Unit = { _, _ -> }
+    var onTaskComplete: (String, TaskCompletePayload) -> Unit = { _, _ -> }
+    private var wantsDispatch = false
+    private var binding = false
+    private var whenBound: (() -> Unit)? = null
+    private val sessionId = "glass-" + uuid()
     var onReady: () -> Unit = {}
 
     private val main = Handler(Looper.getMainLooper())
     private val rokidClientId = BuildConfig.ROKID_CLIENT_ID.trim().ifBlank { DEFAULT_CLIENT_ID }
-    private val replayPreferences = context.getSharedPreferences("inspection_message_replay", Context.MODE_PRIVATE)
-    private val replayLedger = ProtocolReplayLedger(
-        replayPreferences.getStringSet(KEY_REPLAY_KEYS, emptySet()).orEmpty(),
-    )
     @Volatile private var listenersRegistered = false
     @Volatile private var registrationInFlight = false
     @Volatile private var clientReady = false
     @Volatile private var readyNotified = false
     @Volatile private var released = false
+    private var retries = 0
+    private val registrationTimeout = Runnable {
+        if (!released && listenersRegistered && !clientReady) {
+            runCatching { GlassSdk.getGlassMessageService()?.removeMessageListener(messageListener) }
+            listenersRegistered = false
+            scheduleRegistrationRetry("手机消息服务未就绪")
+        }
+    }
     private val retryRegistration = Runnable {
-        if (!released) initialize()
+        if (!released) bind()
     }
     private val heartbeat = object : Runnable {
         override fun run() {
@@ -64,7 +68,8 @@ class RokidGlassTransport(private val context: Context) {
         if (released) return
         main.removeCallbacks(retryRegistration)
         onStatus(reason)
-        main.postDelayed(retryRegistration, 2_000L)
+        if (retries < 4) main.postDelayed(retryRegistration, 2_000L shl retries++)
+        else onStatus("注册失败，请检查企业系统后重连")
     }
     private val clientCallback = object : IClientCallback.Stub() {
         override fun onReady() {
@@ -97,80 +102,79 @@ class RokidGlassTransport(private val context: Context) {
         runCatching {
             when (envelope.type) {
                 "task.dispatch" -> onDispatch(envelope)
-                "step.ack" -> {
-                    if (!replayLedger.isRemembered(envelope)) {
-                        val payload = ProtocolCodec.payload(envelope, StepAckPayload::class.java) as StepAckPayload
-                        val expectedCommandId = ProtocolCommandIds.stepAck(
-                            envelope.taskId.orEmpty(),
-                            payload.expectedStepId,
-                            payload.revision,
-                            payload.accepted,
-                        )
-                        check(envelope.commandId == expectedCommandId) { "步骤 ACK commandId 不匹配" }
-                        val applied = runCatching { onStepAck(envelope.taskId.orEmpty(), payload) }.getOrDefault(false)
-                        if (applied) rememberReplay(envelope)
-                    }
-                }
-                "photo.ack" -> {
-                    if (!replayLedger.isRemembered(envelope)) {
-                        val payload = ProtocolCodec.payload(envelope, PhotoAckPayload::class.java) as PhotoAckPayload
-                        val expectedCommandId = ProtocolCommandIds.photoAck(payload.photoId, payload.accepted)
-                        check(envelope.commandId == expectedCommandId) { "照片 ACK commandId 不匹配" }
-                        val applied = runCatching { onPhotoAck(envelope.taskId.orEmpty(), payload) }.getOrDefault(false)
-                        if (applied) rememberReplay(envelope)
-                    }
-                }
-                "task.complete" -> {
-                    if (!replayLedger.isRemembered(envelope)) {
-                        val payload = ProtocolCodec.payload(envelope, TaskCompletePayload::class.java) as TaskCompletePayload
-                        val taskId = envelope.taskId.orEmpty()
-                        val expectedCommandId = ProtocolCommandIds.taskComplete(taskId)
-                        check(envelope.commandId == expectedCommandId) { "任务完成 commandId 不匹配" }
-                        val applied = runCatching { onTaskComplete(taskId, payload) }.getOrDefault(false)
-                        if (applied) rememberReplay(envelope)
-                    }
-                }
+                // The immutable pending request in the atomic task record is the replay
+                // boundary. Command IDs alone cannot identify two different rejections.
+                "step.ack" -> onStepAck(checkNotNull(envelope.taskId),
+                    ProtocolCodec.payload(envelope, StepAckPayload::class.java) as StepAckPayload)
+                "photo.ack" -> onPhotoAck(checkNotNull(envelope.taskId),
+                    ProtocolCodec.payload(envelope, PhotoAckPayload::class.java) as PhotoAckPayload)
+                "task.complete" -> onTaskComplete(checkNotNull(envelope.taskId),
+                    ProtocolCodec.payload(envelope, TaskCompletePayload::class.java) as TaskCompletePayload)
             }
-        }.onFailure { error ->
-            if (!released) onStatus("巡检消息无法处理：${error.message.orEmpty()}")
-        }
+        }.onFailure { if (!released) onStatus("无效回执，保留原记录") }
     }
 
     fun initialize() {
-        if (released) return
-        if (listenersRegistered) {
+        retries = 0
+        main.removeCallbacks(retryRegistration)
+        wantsDispatch = true
+        // Manual reconnect can follow a phone-side Bluetooth interruption with
+        // no service disconnect. Replay the same state even if already bound.
+        readyNotified = false
+        if (listenersRegistered && clientReady && runCatching { GlassSdk.isReady() }.getOrDefault(false)) {
             notifyReady()
-            return
+        } else bind()
+    }
+
+    fun cameraService(action: () -> Unit) {
+        whenBound = action
+        bind()
+    }
+
+    private fun bound() {
+        if (released) return
+        binding = false
+        whenBound?.also { whenBound = null }?.invoke()
+        if (wantsDispatch) register()
+    }
+
+    private fun disconnected() {
+        if (released) return
+        binding = false
+        main.removeCallbacks(heartbeat)
+        listenersRegistered = false
+        registrationInFlight = false
+        clientReady = false
+        readyNotified = false
+        if (wantsDispatch) scheduleRegistrationRetry("眼镜 SDK 断开，重试绑定")
+    }
+
+    private fun bind() {
+        if (released) return
+        runCatching {
+            if (GlassSdk.isReady()) { bound(); return }
+            if (binding) return
+            binding = true
+            GlassSdk.bindSecurityService(context, object : IServiceConnectionCallback {
+                override fun onServiceConnected() { main.post { bound() } }
+                override fun onServiceDisconnected() { main.post { disconnected() } }
+                override fun onBindingDied() { main.post { disconnected() } }
+            })
+            main.postDelayed({
+                if (binding && !released) {
+                    binding = false
+                    onStatus("企业 SDK 未就绪，请核对系统与服务")
+                }
+            }, 8_000L)
+        }.onFailure {
+            binding = false
+            onStatus("企业 SDK 不可用，请检查系统版本")
         }
-        if (GlassSdk.isReady()) { register(); return }
-        GlassSdk.bindSecurityService(context, object : IServiceConnectionCallback {
-            override fun onServiceConnected() {
-                if (!released) register()
-            }
-            override fun onServiceDisconnected() {
-                if (released) return
-                main.removeCallbacks(heartbeat)
-                listenersRegistered = false
-                registrationInFlight = false
-                clientReady = false
-                readyNotified = false
-                scheduleRegistrationRetry("眼镜 SDK 服务断开，正在重试绑定")
-            }
-            override fun onBindingDied() {
-                if (released) return
-                main.removeCallbacks(heartbeat)
-                listenersRegistered = false
-                registrationInFlight = false
-                clientReady = false
-                readyNotified = false
-                scheduleRegistrationRetry("眼镜 SDK 绑定失效，正在重试")
-            }
-        })
     }
 
     private fun register() {
         if (released || listenersRegistered || registrationInFlight) return
-        val messageService = GlassSdk.getGlassMessageService() ?: run {
+        val messageService = runCatching { GlassSdk.getGlassMessageService() }.getOrNull() ?: run {
             scheduleRegistrationRetry("眼镜消息服务尚未就绪，等待 SDK 回调重试")
             return
         }
@@ -179,6 +183,8 @@ class RokidGlassTransport(private val context: Context) {
             GlassSdk.registerClient(rokidClientId, clientCallback)
             messageService.setMessageListener(messageListener)
             listenersRegistered = true
+            main.removeCallbacks(registrationTimeout)
+            main.postDelayed(registrationTimeout, 10_000)
             onStatus("眼镜消息监听已注册，等待 SDK client 就绪")
             // registerClient is asynchronous. If the callback was delivered
             // synchronously, the posted callback will see listenersRegistered;
@@ -200,6 +206,8 @@ class RokidGlassTransport(private val context: Context) {
     private fun notifyReady() {
         if (released || !listenersRegistered || !clientReady || readyNotified) return
         readyNotified = true
+        retries = 0
+        main.removeCallbacks(registrationTimeout)
         onStatus("眼镜端已就绪，等待任务")
         main.removeCallbacks(heartbeat)
         main.post(heartbeat)
@@ -208,9 +216,7 @@ class RokidGlassTransport(private val context: Context) {
 
     /** Periodically expose real device liveness; this is not a task ACK. */
     private fun sendHeartbeat() {
-        val deviceId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
-            ?.takeIf { it.isNotBlank() }
-            ?: "glass-${Build.MODEL.ifBlank { "unknown" }.replace(Regex("[^A-Za-z0-9_.-]"), "_")}"
+        val deviceId = sessionId
         val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         val battery = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
             ?.takeIf { it in 0..100 }
@@ -227,15 +233,19 @@ class RokidGlassTransport(private val context: Context) {
         }.getOrNull().orEmpty().ifBlank { "unknown" }
         val envelope = ProtocolEnvelope(
             type = "device.heartbeat",
-            sentAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()),
+            sentAt = now(),
             deviceId = deviceId,
             payload = ProtocolCodec.json(DeviceHeartbeatPayload(appVersion, "ready", battery)),
         )
         sendControlEnvelope(envelope, "SecurityPhone", "device.heartbeat")
     }
 
-    fun sendTaskAck(taskId: String, accepted: Boolean = true, reason: String? = null) {
-        send("task.ack", taskId, ProtocolCommandIds.taskAck(taskId, accepted), mapOf("accepted" to accepted, "reason" to reason))
+    fun sendTaskAck(taskId: String, accepted: Boolean = true, reason: String? = null, retryable: Boolean = false) {
+        send("task.ack", taskId, ProtocolCommandIds.taskAck(taskId, accepted), TaskAckPayload(accepted, reason, retryable))
+    }
+
+    fun sendMetadata(taskId: String, photo: PhotoUploadPayload) {
+        send("photo.upload", taskId, ProtocolCommandIds.photoUpload(photo.photoId), photo)
     }
 
     fun sendTaskStart(taskId: String) {
@@ -266,7 +276,7 @@ class RokidGlassTransport(private val context: Context) {
             type = type,
             commandId = commandId,
             taskId = taskId,
-            sentAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()),
+            sentAt = now(),
             payload = ProtocolCodec.json(payload),
         )
         sendControlEnvelope(envelope, "SecurityPhone", type)
@@ -274,7 +284,7 @@ class RokidGlassTransport(private val context: Context) {
 
     private fun sendControlEnvelope(envelope: ProtocolEnvelope, clientId: String, label: String) {
         if (released) return
-        val service = GlassSdk.getGlassMessageService() ?: run {
+        val service = runCatching { GlassSdk.getGlassMessageService() }.getOrNull() ?: run {
             onStatus("$label 未发送：消息服务不可用")
             return
         }
@@ -286,20 +296,24 @@ class RokidGlassTransport(private val context: Context) {
             runCatching {
                 service.sendTextMessageByClassicBTWithClient(message, clientId)
             }.onSuccess {
-                if (!released) onStatus("已发送 $label")
+                if (!released && label != "device.heartbeat") onStatus("已交蓝牙，等业务回执")
             }.onFailure { error ->
                 if (!released) onStatus("$label 发送失败：${error.message.orEmpty()}")
             }
             return
         }
-        val p2p = GlassSdk.getP2PGoService() ?: run {
+        val p2p = runCatching { GlassSdk.getP2PGoService() }.getOrNull() ?: run {
             onStatus("$label 未发送：蓝牙和 P2P 消息通道均未连接")
             return
         }
+        val answered = java.util.concurrent.atomic.AtomicBoolean()
+        main.postDelayed({
+            if (!released && answered.compareAndSet(false, true)) onStatus("P2P 状态查询超时")
+        }, 8_000)
         runCatching {
             p2p.isConnect(object : P2pResultCallback.Stub() {
                 override fun onResult(connected: Boolean) {
-                    if (released) return
+                    if (released || !answered.compareAndSet(false, true)) return
                     if (!connected) {
                         onStatus("$label 未发送：蓝牙和 P2P 消息通道均未连接")
                         return
@@ -307,7 +321,7 @@ class RokidGlassTransport(private val context: Context) {
                     runCatching {
                         service.sendTextMessageByP2PWithClient(message, clientId)
                     }.onSuccess {
-                        if (!released) onStatus("已通过 P2P 发送 $label")
+                        if (!released && label != "device.heartbeat") onStatus("已交 P2P，等业务回执")
                     }.onFailure { error ->
                         if (!released) onStatus("$label P2P 发送失败：${error.message.orEmpty()}")
                     }
@@ -323,32 +337,15 @@ class RokidGlassTransport(private val context: Context) {
         main.removeCallbacks(heartbeat)
         main.removeCallbacksAndMessages(null)
         if (listenersRegistered) {
-            GlassSdk.getGlassMessageService()?.removeMessageListener(messageListener)
+            runCatching { GlassSdk.getGlassMessageService()?.removeMessageListener(messageListener) }
         }
         listenersRegistered = false
         registrationInFlight = false
         clientReady = false
         readyNotified = false
         runCatching {
-            if (GlassSdk.isReady()) GlassSdk.release()
+            if (GlassSdk.isReady() || binding) GlassSdk.release()
         }
-    }
-
-    private fun rememberReplay(envelope: ProtocolEnvelope): Boolean {
-        val isNew = replayLedger.remember(envelope)
-        if (isNew) {
-            // ACKs are only UI/state notifications on the glasses side. A
-            // duplicate is safe to suppress, and the ledger survives an
-            // Activity/SDK restart so reconnects do not replay old ACKs.
-            replayPreferences.edit()
-                .putStringSet(KEY_REPLAY_KEYS, replayLedger.snapshot())
-                // The callback is only considered applied after the replay
-                // identity has crossed the process-death boundary. This is
-                // a tiny set (bounded by ProtocolReplayLedger), so the
-                // synchronous commit is preferable to a crash window here.
-                .commit()
-        }
-        return isNew
     }
 
 }

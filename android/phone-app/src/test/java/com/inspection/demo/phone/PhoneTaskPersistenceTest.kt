@@ -26,6 +26,7 @@ import org.robolectric.annotation.Config
 /** Exercises real Room/SQLite commits and failures without a device or SDK. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
+@org.robolectric.annotation.ConscryptMode(org.robolectric.annotation.ConscryptMode.Mode.OFF)
 class PhoneTaskPersistenceTest {
     private lateinit var context: Context
     private lateinit var database: InspectionDatabase
@@ -46,7 +47,8 @@ class PhoneTaskPersistenceTest {
     )
 
     @Before
-    fun setUp() {
+    fun setUp() = runBlocking {
+        installSqliteForLinuxArm()
         context = RuntimeEnvironment.getApplication()
         context.deleteDatabase(databaseName)
         context.getSharedPreferences("phone_inspection_task", Context.MODE_PRIVATE).edit().clear().commit()
@@ -71,7 +73,7 @@ class PhoneTaskPersistenceTest {
     }
 
     @Test
-    fun completingTaskPersistsReportBeforeAckAndSurvivesReopen() {
+    fun completingTaskPersistsReportBeforeAckAndSurvivesReopen() = runBlocking {
         // No Activity, send callback or explicit enqueue runs in this test.
         assertTrue(taskStore.markStepComplete(taskId, finalCompletion).accepted)
         database.close()
@@ -86,7 +88,7 @@ class PhoneTaskPersistenceTest {
     }
 
     @Test
-    fun reportInsertFailureRollsBackFinalSnapshotAndHistory() {
+    fun reportInsertFailureRollsBackFinalSnapshotAndHistory() = runBlocking {
         database.openHelper.writableDatabase.execSQL(
             "CREATE TRIGGER reject_report BEFORE INSERT ON inspection_sync_queue BEGIN SELECT RAISE(ABORT, 'disk write rejected'); END",
         )
@@ -100,7 +102,7 @@ class PhoneTaskPersistenceTest {
     }
 
     @Test
-    fun repeatedFinalCompletionPreservesSuccessfulUploadAndOriginalHistory() {
+    fun repeatedFinalCompletionPreservesSuccessfulUploadAndOriginalHistory() = runBlocking {
         assertTrue(taskStore.markStepComplete(taskId, finalCompletion).accepted)
         assertTrue(syncStore.markSending(taskId, 1_000L))
         assertTrue(syncStore.markSucceeded(taskId))
@@ -113,10 +115,10 @@ class PhoneTaskPersistenceTest {
     }
 
     @Test
-    fun retryRepairsLegacyCompletedTaskWithMissingReport() {
+    fun retryRepairsLegacyCompletedTaskWithMissingReport() = runBlocking {
         assertTrue(taskStore.markStepComplete(taskId, finalCompletion).accepted)
         val history = taskStore.loadHistory().single()
-        runBlocking { database.syncQueueDao().clearAll() }
+        database.openHelper.writableDatabase.execSQL("DELETE FROM inspection_sync_queue")
         database.close()
         openStores()
         assertTrue(taskStore.markStepComplete(taskId, finalCompletion).accepted)
@@ -125,8 +127,9 @@ class PhoneTaskPersistenceTest {
     }
 
     @Test
-    fun legacyQueueMergesWithAtomicReportsAndKeepsSuccessfulState() {
+    fun legacyQueueMergesWithAtomicReportsAndKeepsSuccessfulState() = runBlocking {
         assertTrue(taskStore.markStepComplete(taskId, finalCompletion).accepted)
+        assertTrue(syncStore.markSending(taskId))
         assertTrue(syncStore.markSucceeded(taskId))
         val succeeded = syncStore.load().single()
         val oldReport = succeeded.copy(
@@ -150,8 +153,9 @@ class PhoneTaskPersistenceTest {
     }
 
     @Test
-    fun archivedFinalAckReplayUsesOriginalTaskWithoutChangingNewAssignment() {
+    fun archivedFinalAckReplayUsesOriginalTaskWithoutChangingNewAssignment() = runBlocking {
         assertTrue(taskStore.markStepComplete(taskId, finalCompletion).accepted)
+        assertTrue(syncStore.markSending(taskId))
         assertTrue(syncStore.markSucceeded(taskId))
         val report = syncStore.load().single()
         val history = taskStore.loadHistory().single()

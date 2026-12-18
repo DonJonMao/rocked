@@ -24,17 +24,18 @@
           "payload": {
             "required": ["template", "asset", "assignee", "steps"],
             "properties": {
+              "demo": { "type": "boolean", "description": "未指定时按演示处理，现场任务须与私有台账匹配" },
               "template": { "type": "object", "required": ["id", "name", "version"], "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "version": { "type": "integer", "minimum": 1 } } },
               "asset": { "type": "object", "required": ["id", "code", "name", "location"], "properties": { "id": { "type": "string" }, "code": { "type": "string" }, "name": { "type": "string" }, "location": { "type": "string" } } },
               "assignee": { "type": "object", "required": ["id", "name"], "properties": { "id": { "type": "string" }, "name": { "type": "string" } } },
               "schedule": {
                 "type": "object",
-                "required": ["date", "timeSlot"],
+                "required": ["date", "timeSlot", "shift"],
                 "properties": {
-                  "date": { "type": "string" },
-                  "timeSlot": { "type": "string" },
-                  "shift": { "type": "string" },
-                  "engineer": { "type": "string", "description": "选填的值班工程师姓名，随任务快照和报告原样保留；不表示审核或电子签名。未填写时可省略。" }
+                  "date": { "type": "string", "format": "date" },
+                  "timeSlot": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+                  "shift": { "enum": ["白班", "夜班"] },
+                  "engineer": { "type": "string", "description": "源表第一页可选姓名，不代表审核或签章" }
                 }
               },
               "steps": {
@@ -90,10 +91,11 @@
         "required": ["commandId", "taskId"],
         "properties": {
           "payload": {
-            "required": ["expectedStepId"],
+            "required": ["expectedStepId", "revision"],
             "properties": {
               "expectedStepId": { "type": "string", "minLength": 1 },
               "revision": { "type": "integer", "minimum": 1 },
+              "requestId": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$", "description": "操作员新提交分配新 ID，原内容重试沿用，step.ack 原样回显" },
               "result": { "enum": ["normal", "abnormal", "shutdown", "standby", "not_applicable"] },
               "note": { "type": "string" },
               "assetCode": { "type": "string" },
@@ -110,12 +112,20 @@
       }
     },
     {
+      "if": { "properties": { "type": { "const": "step.ack" } } },
+      "then": { "properties": { "payload": { "required": ["accepted"] } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "photo.ack" } } },
+      "then": { "properties": { "payload": { "required": ["photoId"] } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "photo.upload" } } },
       "then": {
         "required": ["commandId", "taskId"],
         "properties": {
           "payload": {
-            "required": ["photoId", "stepId", "fileName", "mimeType", "width", "height"],
+            "required": ["photoId", "stepId", "fileName", "mimeType", "width", "height", "sha256", "sizeBytes"],
             "properties": {
               "photoId": { "type": "string", "minLength": 1 },
               "stepId": { "type": "string", "minLength": 1 },
@@ -123,15 +133,15 @@
               "mimeType": { "enum": ["image/jpeg", "image/png", "image/webp"] },
               "width": { "type": "integer", "minimum": 1 },
               "height": { "type": "integer", "minimum": 1 },
-              "sha256": { "type": "string" },
-              "sizeBytes": { "type": "integer", "minimum": 1 }
+              "sha256": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" },
+              "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 10485760 }
             }
           }
         }
       }
     },
     {
-      "if": { "properties": { "type": { "enum": ["task.ack", "photo.ack", "task.complete"] } } },
+      "if": { "properties": { "type": { "enum": ["task.ack", "photo.ack", "task.complete", "task.start", "task.pause", "task.resume"] } } },
       "then": {
         "required": ["commandId", "taskId"],
         "properties": {
@@ -139,6 +149,7 @@
             "required": ["accepted"],
             "properties": {
               "accepted": { "type": "boolean" },
+              "retryable": { "type": "boolean" },
               "photoId": { "type": "string", "minLength": 1 },
               "reason": { "type": "string" }
             }

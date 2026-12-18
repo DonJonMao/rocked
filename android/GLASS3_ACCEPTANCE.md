@@ -1,0 +1,96 @@
+# Glass 3 0.2.0 验收记录
+
+2026-12-18，开发起点为 `9a82ba770547b1143316b95a181d9f2e5650e861` 加工作区已有的服务器、手机和协议修改。审查参照为 `b26fb0b`。起点已有部分有限数和异常读数检查，缺少报告中提及的部分手机恢复类，因此以实际代码、附件基准和新增回归测试为准。合并前后的安装包分别记录。最新回归计数见[执行计划](../EXECUTION_PLAN.md#合并远端后的验证)。本轮 APK、私有配置、日志与截图仅在本地留存。
+
+**当前只完成主机验收。** 检查到的 USB ADB 接口为 0，未访问个人设备。实际型号、固件、API、ABI、镜腿和系统按键行为、相机服务、文件跨进程可读性、SDK 激活、蓝牙、P2P 和真机升级均未测。没有经核实的正式签名和企业参数。Debug 限授权演练，Release 未签名，不可安装。
+
+## 本地交付与签名（合并后）
+
+本次提交对应的私有单机包为 `android/.private/Glass3-Mac-0.2.0-merged-debug.zip`。包名 `com.inspection.demo.glass`，版本 0.2.0（2），最低 API 29。Linux 主机解压后校验 16 个文件，验证 APK、台账样例和合成报告，并以模拟 adb 复验只读预检、首装和同签名覆盖。安装方法见 [Mac 交接](FIELD_HANDOFF.md)。现场记录请使用下面这组摘要。
+
+| 对象 | SHA-256 |
+|---|---|
+| ZIP | `6515093aec07417d9ba6458ee7bab75ab2e9cc3739d83ed898545b445dff8536` |
+| 眼镜 Debug APK | `87dec1699e45290815e28bc10696194864c3842b719153bc95296a92c742a12f` |
+| Android Debug 证书 | `54691e01b8330af8dc395e8dd1de0b193764161a8e31cd87c97bbf29aaa627f5` |
+
+## 本地交付与签名（合并前）
+
+本次包位于 `android/.private/Glass3-Mac-0.2.0-debug.zip`。解压目录同名，须整体保留。Linux 上在含中文和空格的目录解压后用 `shasum -a 256 -c SHA256SUMS` 核对 16 个文件，并验证 shell 权限及语法、无设备只读验包、证书锁定和合成报告。另以解压后的安装脚本、真实 APK 和模拟 adb 验证默认只预检、明确安装及同签名覆盖，见 zip-mock-install.log。详见 [Mac 安装、升级与取回](FIELD_HANDOFF.md)及[官方 SDK 核对](GLASS3_SDK_NOTES.md)。
+
+| 对象 | 核对值 |
+|---|---|
+| ZIP SHA-256 | `3acb982b05575ca942e5476be89b519dfa7e2bb3826eb476b9b11e09439dc605` |
+| 眼镜安装包 | `apk/glass-app-debug.apk`，`com.inspection.demo.glass`，0.2.0（2），API 29 起，target 34，无原生 ABI 限制 |
+| 眼镜 APK SHA-256 | `909148284a26cab1df762600a442e3c1575ac1138a2fe39ad8c00ed76af0a7cb` |
+| 证书 SHA-256 | `54691e01b8330af8dc395e8dd1de0b193764161a8e31cd87c97bbf29aaa627f5`，Android Debug，apksigner 验证 v2 通过 |
+| 内置演示目录 SHA-256 | `9c04477cab2e113056dcdcf5dfe237fa469d7a2e709ea7a81235bd4c7e9602e5` |
+| 合成报告 | `samples/synthetic.zip`，SHA-256 `e3bbfb64a07c5bd81131fb93e27f6f5eb706c9014d6270597cf34fec4fad13be`。11 步，chiller-03 报 958 kPa 异常、03:12。Pillow 读回合成 PNG 24×16，摘要和归属相符 |
+| 台账配置 | `samples/site-example.json` 通过 `python3 android/build-catalog.py --mapping 文件名`。该样例仅说明映射格式，SAMPLE 编号没有装入当前包。参见 [私有构建](README.md) |
+| 手机主机检查包 | `android/.private/debug-xion39vs/apk/phone-app-debug.apk`，`com.inspection.demo.phone`，0.2.0（2），API 24 起，同一 Debug 证书，SHA-256 `9c00bfa5e92c2e1b12b4caddc43a39e9810c6eeecbe76b11eef9d8cae163c182`。缺少企业参数，未装入单机 ZIP |
+
+两端 Release 均已组装并执行无签名检查。脚本用一次性测试证书单独验证变体选择，未把它用于交付。正式签名需完整私有配置及独立核实的证书指纹。下一步在源码 android 目录执行 `./package-release.sh --glass-only --field-config inspection.properties --cert-sha256 "$CERT"`，不能以调试证书代替。第一次设备只读核验在解压目录执行 `./install-mac.sh --glass "$GLASS"`。
+
+## 按审查号复现与验收
+
+下表各项均已改代码。证据列只描述主机验证或源码核对。现场编号对应 [未执行的现场表](SMOKE_TEST.md)，使用同一 APK 摘要逐项填写。以下测试类在三个模块的 `src/test/java` 目录下。两端同名的 MainActivity 分属 glass 和 phone 包。
+
+| 编号 | 优先级与复现动作 | 实施与本轮主机证据 | 现场待验 |
+|---|---|---|---|
+| 01 | P0 横屏、泵双字段和长标题 | 移除 Manifest 强制横屏。TempleScreen 每页最多三行，GlassDisplayTest 实测逻辑画布 480×640、160/320 dpi 时焦点纵向均为 356–422、422–488、488–554。长文另分页 | A3/A6 光学可读性 |
+| 02 | P0 聚焦拍照却完成、长按及双通道 | TempleKeys 按代次绑定按下与抬起，左右只移动，确认只激活所选项。物理有序广播与滑动分开。GlassRecoveryTest 覆盖跨页抬键、重复与双通道，GlassUiTest 通过 Activity 发键 | A3 固件实际顺序、长按保留动作 |
+| 03 | P0 无触屏输入、重启无法核对 | TempleEditor 支持符号、小数、退格、拼音首字母分组常用字及短语。GlassUiTest 验证资产错码、AHU 自定义、双字段泵、冷机 958、03:12、复核并查图。记录与照片只读，旧版缺失引导查原手机 | A2/A4/A7/B2 |
+| 04 | P0 非有限、意外选项、阈值、类别 | StepValidator 与 TaskGuard 共享模板上下文。Building4ParityTest 真实生产校验零差异，另测 C0009/10、C0694/95、C0952/57、缺说明与证据，拆分旧断言 | B1/B2 |
+| 05 | P0 隐藏确认值串步 | Job.candidate 对内部项显式完成记录确认，首末独立勾选。冷机 UI 拒绝未确认首末项，核对最终报告每条 confirmed | A2/A7 |
+| 06 | P0 未开始、暂停、退后台时空控件反写 | 用绑定任务、步骤和持久版本保存模型，每次编辑串行落盘。GlassUiTest 编辑中重建、暂停后两次 Activity 重建并读盘、暂停失败、第二单空草稿通过 | A6/A9/B4 |
+| 07 | P0 超时后改 Y 仍发 X | 待确认页只读，允许重发原副本。GlassUiTest 推进时钟 9 秒、重试、重建，GlassRecoveryTest 对比原值和请求号 | C2 |
+| 08 | P0 同一步拒绝两次、旧回执晚到 | revision 保持步骤序号。新提交 UUID、原样重试和手机回显。以持久化 pending 判定，不由命令号单独挡回执。两次拒绝、迟到成功及无标识成功均有断言，旧请求仅对旧待发项匹配 | C3 两端配套升级 |
+| 09 | P0 末步 ACK 与终态乱序或丢失 | 提前终态随快照保存。超时主动原样重发末步，旧版无明细时以 task.resume 重查。GlassRecoveryTest 验证未确认不能换单。GlassUiTest 模拟保持同一连接，推进时钟并解码重发报文，核对收到终态后停发。PhonePersistenceTest 验证 B 活动时仅取 A 原终态 | C3 在线丢包与断连 |
+| 10 | P0 A、B 完成后重导 A | UUID 建单。PhoneTaskStore 在 Room 事务中核对活动、历史、队列并原子归档。PhonePersistenceTest 对比时间、内容、同步成功和历史重放，另测多实例 | C5 |
+| 11 | P0 选拍后立即提交、延迟授权、无回调 | 请求与任务、步骤、token 绑定，30 秒超时且不自动重拍。GlassUiTest 验证拒绝、退后台、重拍、明确放弃、旧机柜必拍。GlassRecoveryTest 注入无响应和重复回调 | A5/B3/B4 成像、系统权限 |
+| 12 | P0 暂时拒绝及清队列失败 | 原图、确认状态和待发引用共用原子快照。GlassRecoveryTest 验证临时拒绝保留、永久拒绝要求处理、确认重开不复发。手机事务失败由原流重试 | C4 |
+| 13 | P0 先流后元数据、同名或跨任务冲突 | PhonePhotoInbox 按任务、步骤、大小、摘要和流标签关联，歧义隔离，临时文件随机命名，正式证据按任务、照片及内容摘要派生私有文件名。PhonePersistenceTest 覆盖同 ID 跨单、乱序、重复、坏图、失败重试，GuardRegressionTest 拒绝未来步骤 | C4 SDK 文件与流 |
+| 14 | P1 心跳或连接替换操作提示 | 独立状态行和错误行，GlassDisplayTest 在滑动中反复发连接状态并对比错误，GlassUiTest 在本机任务中推进模拟时钟 60 秒，真实 SDK 心跳待验 | A3 真实心跳 |
+| 15 | P1 同名自动连接、空扫描、永久拒绝 | RokidPhoneTransport 显示设备名及地址尾号，用户选择，区分控制与文件通道、超时与重连。DispatchRetryControllerTest 验证暂缓退避、永久拒绝和对应成功停止。厂商扫描分支仅编译与代码核对 | C1/C2 同名设备、拒权、无回调 |
+| 16 | P1 文件异步失败、巨图与主线程读取 | PhotoRelay 有界 P2P→蓝牙文件→小流回退，流限 256 KiB。EvidenceArchive 限文件 10 MiB、1600 万像素、抽样解码。GlassRecoveryTest 注入回调超时、false、损坏和超限。只用私有路径 | B4/C4 真实跨进程路径和通道上限 |
+| 17 | P1 损坏快照被视为空任务 | GlassTaskStore 校验摘要、顺序、索引、证据、报告，串行原子替换。两端仅迁移成功后清旧值，损坏记录阻断覆盖。GlassRecoveryTest 与 PhonePersistenceTest 验证旧偏好、Room、过期写入、空间失败 | B4/B5 旧安装升级 |
+| 18 | P1 外部文件直接下发、错误类型被强转 | VIEW/SEND/选择器统一 2 MiB 有界 UTF-8 解码和预览。PhoneImportUiTest 验证 SEND 文本取消、重建、重投与确认。ProtocolCodec 严格 JSON 类型及身份，12 份 JSON 示例通过同一份 v1 Schema，完整样例会话在主机 Room 联测通过 | C1 Android 文件提供方 |
+| 19 | P1 仅最近三条、关注项混记为异常 | 双端历史可选单。InspectionReportBuilder 分列状态并保留 flaggedStepCount。报告、上传和证据包分离。GlassUiTest 与 GlassDisplayTest 验证历史、取消、下载提供方、读回摘要与失败撤回，手机队列测试区分状态 | A8/C5/C6 SAF、Mac 取回 |
+| 20 | P1 零时间发送中、无限响应 | InspectionSync、PhoneSyncStore 恢复旧租约，拒绝与成功不重置。ReportUploadHttpClientTest 测 3 MiB 错误响应，TaskDispatchFileParserTest 测 2 MiB 输入限制。InspectionHttpsLoopbackTest 及独立 API 联调覆盖禁重定向、重试、照片归档和幂等键 | C6 实际授权地址 |
+| 21 | P1 默认带入密钥并覆盖公开目录 | 仅显式 fieldConfig/siteCatalog，禁打包服务器通用令牌，默认不带联调 CA。field.py 新建私有目录，脚本验证旧路径和错误配置被拒。已跟踪旧候选无变化 | 核实企业配置和正式证书 |
+| 22 | P1 变体错验、签名不符、设备接反 | field-script-smoke.sh 以实际构建和模拟 adb 测单机、双机、无授权、传反、选错包或证书、降级、空间与 ABI。临时测试签名只验证脚本。诊断仅统计目标进程日志级别 | B5 真实安装和 Mac |
+| 23 | P1 bash -n 只检查首个脚本、眼镜无测试 | host-smoke.sh 逐个解析，强制重跑六组单测并检查 XML 新鲜度、失败和跳过。负向注入脚本语法错误、无测试及旧 XML 均被阻断 | 真机矩阵仍独立 |
+
+## 合并前的复跑与证据
+
+已读取六组共 38 份 JUnit XML。每个变体共 123 项，其中 122 项通过、1 项按条件跳过，失败与错误均为 0。以下列出各变体单独计数。JVM 子集和 1,184 条数据驱动输入不重复计入变体总数。
+
+| 模块 | Debug 通过 / 跳过 | Release 通过 / 跳过 | Lint 警告 Debug / Release |
+|---|---:|---:|---:|
+| protocol | 63 / 0 | 63 / 0 | 0 / 0 |
+| glass-app | 25 / 0 | 25 / 0 | 7 / 7 |
+| phone-app | 34 / 1 | 34 / 1 | 27 / 26 |
+
+六组 lint 无错误。眼镜和手机每个变体的传递依赖分别有 3 条和 11 条 TrustAllX509TrustManager 警告。其余涉及属性兼容、字符串资源、偏好提交、KAPT 和自定义 lint 检查版本等。业务 HTTPS 仍限制系统信任与重定向。服务端测试有一条 Starlette 测试客户端弃用警告。未关闭这些检查。
+
+- 基准 ZIP 在仓库外解压。Node 24.24.0 执行 `node "$KIT/verify-web.mjs" > "$TMP/recheck.json"`，再执行 `cmp "$KIT/Glass3_Building4_Cases.json" "$TMP/recheck.json"`。附件 SHA-256 为 `c678b3b909d3bb5d6e7175318cb083af6896e648ab3dbbb6bf9d2d497fc3136b`（指 JSON 文件）。135 个内部检查项、1,184 例，547 允许、637 拒绝，120 种组合独立创建、编码、解码和校验。另从 Web 的 toAndroidTaskDispatch 实际输出 120 个 JSON 信封，手机 TaskDispatchFileParser 与目录检查全部接受。拆出的测试资源是原文 gzip，逐字节比对一致。
+- `python3 "$KIT/verify-examples.py"` 在起点报 revision 3 和 cmd-step-0002，修正为 2 和 complete-task-building4-0001-chiller-pressure-2 后 12 份通过。完整指令与独立样例见 [协议说明](../protocol/README.md)。
+- Web 使用当前源码与锁文件的隔离副本，避免覆盖被既有容器挂载的 dist。执行 npm ci、npm run typecheck、npm run lint、npm test、npm run build、npm run test:e2e、DEMO_BUILD=1 npm run test:e2e。单元 46/46，开发与生产各 33/33。浏览器视口分别为 1366×768、1440×900、1920×1080，截图保存整页，长页面的图片高度会超过视口。每种模式 30 张图在 `artifacts/screenshots/glass3-20261218/{dev,prod}/`，含初始、缺照片、执行中、暂停恢复、完成报告。
+- Android 在 android 目录执行 `./gradlew tasks --all`、`./jvm-client-test.sh`、`python3 catalog-smoke.py`、`./host-smoke.sh`。本次 Linux ARM64 环境使用本地 SDK 34、JDK 17、Gradle 8.6、缓存依赖及用户态 AAPT2，离线参数见执行计划。JVM 子集 85 项含一个条件跳过，台账 4/4。脚本包含 `python3 export-smoke.py -v` 的 5 项回归，模拟 USB 验图、损坏、错绑、缺图、路径和覆盖保护。
+- 手机目标服务联测 InspectionServerLiveTest 默认跳过。另用全新随机回环端口、一次性证书和临时 PostgreSQL 验证 HTTPS，复跑见 [隔离测试](../server/tests/README.md)。API 31/31，生产客户端经 HTTPS 归档 123 单、1,703 步、9 份合成照片引用逐一核对字节，重发三套机柜证据未重复归档。隔离管理台基于改用临时地址与凭据的测试副本，实测三个视口、JSON 下载文件名和重载。未向现有服务发送任务。
+- 本地证据位于 `android/.private/verification/`。以 host-final.log、六套 XML 和本轮候选 build.json 为准。最后一次复跑输出 debug-dhygy5_p，双端 APK 与打包轮次的摘要相同，单机 ZIP 内 APK 又逐字节比对一致。host-package.log 记录生成样例的构建，随后仅新增了保持连接丢失终态的测试。保留部分首轮失败日志，联调期间曾处理 Robolectric 位图模拟、界面录入、依赖补齐、HTTPS 测试编译和内容提供方模拟中的问题。最终包不包含任何私有日志、旧包、个人信息、签名私钥或联调令牌。
+
+### 复验入口
+
+- 验证共享规则可在仓库根执行 `cd android && ./gradlew :protocol:testDebugUnitTest --tests '*Building4ParityTest'`。本机离线环境参数和隔离 HTTPS 复跑见 [执行计划](../EXECUTION_PLAN.md)。
+- 现场无 Android 手机时先走 A1–A9，配套设备与企业账号就绪后再走 C1–C6。检查相机私有路径、MediaStore 和 USB 是三个独立步骤。用授权设备预检后，确认安装才运行 `./install-mac.sh --glass "$GLASS" --install`。眼镜应用内核验“设备检查”，通过“历史报告”导出后按手册使用 `python3 docs/glass-export.py pull --glass "$GLASS" --name "$FILE"`。
+- 本次工作文件清单见本机 `android/.private/verification/changed-files.txt`。Web 和 Android 日志、截图与隔离联测材料均不放入 Mac 安装包。
+
+## 审查之外的修复与边界
+
+- 发现一个坏文件会挡住其他完整记录。现在能恢复可核实的在途任务，保留坏文件，并阻止新单覆盖未知记录。手机任务在编辑表单时新增重连入口。资产码编辑器支持常用汉字，派单时拒绝镜腿无法输入的资产码。三条回归先失败后通过，见 recovery-before.log、recovery-after.log。
+- 导出脚本曾把缩写 --c 当作清除指令。现在只有完整 --clean 才会在核验后清理眼镜的导出副本。见 export-before-fix.log、export-final.log。
+- Web 改回正常后仍可能保留故障时间。切换下一单模板时旧记录步骤可能跟新模板串用。新增端到端回归，并同步导出值班工程师字段。
+- 现有服务器管理台会生成不合规班次或时段，归档时可能接受同长度坏图。隔离环境先复现再修复，当前运行服务未更新。旧在途记录仍需核对，未静默改写。
+- 迁移旧眼镜时可能只存在进度而没有已确认的完整内容或完成时间。界面标出缺失，不能据此导出完整最终报告，应查原手机归档。应用保留本机私有记录，导出明文仅用于受控取回。若现场禁止共享存储明文，请暂停导出。
+- 真实认证、手机连接、权限弹窗、相机、系统休眠、文件服务、Release 导出及 macOS 安装均需现场执行。测试替身与服务器回环结果不能代表硬件通过。Lint 的第三方 SDK 信任管理器告警需厂商复核，业务 HTTPS 仍走系统证书校验并禁重定向。静态服务器令牌需另行管理和轮换。

@@ -1,0 +1,18 @@
+{
+  "type": "photo.upload",
+  "version": 1,
+  "messageId": "msg-photo-upload",
+  "commandId": "photo-photo-0001",
+  "taskId": "task-building4-0001",
+  "sentAt": "2026-11-05T09:34:00+08:00",
+  "payload": {
+    "photoId": "photo-0001",
+    "stepId": "chiller-pressure",
+    "fileName": "photo-0001.png",
+    "mimeType": "image/png",
+    "width": 24,
+    "height": 16,
+    "sha256": "4e8ccf3fe7eb2691338387f7de655b49d3045c98efda4090fec136e7a090e4e2",
+    "sizeBytes": 101
+  }
+}

@@ -72,6 +72,14 @@ class ReportUploadHttpClientTest {
         assertEquals(null, endpoint.method)
     }
 
+    @Test
+    fun oversizedErrorBodyNeverEntersQueueOrLogs() = runBlocking {
+        endpoint.status = 503
+        endpoint.responseOverride = "private " + "x".repeat(3 * 1024 * 1024)
+        val result = ReportUploadHttpClient.upload(endpoint.url(), "", entry("report-4", "{}"), enforceHttps = false)
+        assertEquals(ReportUploadResult.Retry("HTTP 503"), result)
+    }
+
     private fun entry(reportId: String, json: String) = InspectionSyncEntry(
         reportId = reportId,
         taskId = reportId,
@@ -87,6 +95,7 @@ class ReportUploadHttpClientTest {
         var method: String? = null
         var headers: Map<String, String> = emptyMap()
         var body: String = ""
+        var responseOverride: String? = null
 
         fun start() {
             running = true
@@ -127,7 +136,7 @@ class ReportUploadHttpClientTest {
                 offset += read
             }
             body = bytes.copyOf(offset).toString(StandardCharsets.UTF_8)
-            val response = if (status in 300..399) "redirect" else "response"
+            val response = responseOverride ?: if (status in 300..399) "redirect" else "response"
             val responseBytes = response.toByteArray(StandardCharsets.UTF_8)
             val output = socket.getOutputStream()
             output.write("HTTP/1.1 $status\r\nContent-Length: ${responseBytes.size}\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))

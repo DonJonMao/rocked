@@ -1,5 +1,17 @@
 # 智能穿戴巡检工作台
 
+## Glass 3 独立巡检与 Android 派单（2026-12-18）
+
+眼镜端 0.2.0 的首选入口为“本机巡检”。离线可选模板、设备、日期、时段、班次和执行人，用镜腿核验资产并填写表单，暂停恢复、复核、生成历史报告。可从“历史报告”导出单个任务及照片，用 Mac 经授权 USB 取回。默认台账用于演练。拍照依赖兼容的厂商服务和授权，必拍步骤仍要求有效照片。
+
+“接收手机任务”保留 Android 派单、Web 文件预览导入、持久化回执和可选 HTTPS 归档。单机无需手机 AK/SK 或服务器。手机协同需配套版本和厂商凭据。请按 Android 工程说明生成新的私有 Debug 演练包。首次安装前请确认系统版本、签名和硬件支持。真机与 macOS 尚未验收。
+
+- [Android 构建与台账配置](android/README.md) · [Mac 安装、升级和导出](android/FIELD_HANDOFF.md) · [官方 SDK 核对](android/GLASS3_SDK_NOTES.md)
+- [23 项修复与验收证据](android/GLASS3_ACCEPTANCE.md) · [现场试用记录（未执行）](android/SMOKE_TEST.md) · [协议示例](protocol/README.md)
+- [隔离 HTTPS 回环测试](server/tests/README.md) · [报告与照片同步合约](android/REPORT_SYNC_CONTRACT.md)
+
+## 浏览器演示
+
 面向领导的当前进度说明见 [LEADERSHIP_STATUS.md](LEADERSHIP_STATUS.md)。
 
 可在一台电脑浏览器操作的中文巡检 Demo：管理人员下发预编排任务，执行人在眼镜模拟区逐步核对设备、采集照片、填写结果，完成后生成巡检报告。管理区、执行区和记录区共享同一份任务状态。

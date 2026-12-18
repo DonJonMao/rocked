@@ -20,6 +20,12 @@ data class InspectionReport(
     val assignee: InspectionAssignee,
     val schedule: InspectionSchedule? = null,
     val steps: List<InspectionReportStep>,
+    val mode: String = "phone",
+    val demo: Boolean = true,
+    val abnormalStepCount: Int = steps.count { it.completion?.result == "abnormal" },
+    val shutdownStepCount: Int = steps.count { it.completion?.result == "shutdown" },
+    val standbyStepCount: Int = steps.count { it.completion?.result == "standby" },
+    val notApplicableStepCount: Int = steps.count { it.completion?.result == "not_applicable" },
 )
 
 data class InspectionReportStep(
@@ -37,13 +43,19 @@ object InspectionReportBuilder {
         completions: Map<String, StepCompletePayload>,
         photoMetadata: Map<String, PhotoUploadPayload>,
         generatedAt: String,
+        mode: String = "phone",
     ): InspectionReport {
+        require(mode in setOf("local", "phone")) { "任务来源无效" }
         val reportSteps = task.steps.map { step ->
             val completion = completions[step.id]
             InspectionReportStep(
                 step = step,
                 completion = completion,
-                photos = completion?.photoIds.orEmpty().mapNotNull(photoMetadata::get),
+                photos = completion?.photoIds.orEmpty().map { id ->
+                    val photo = photoMetadata[id]
+                    require(photo != null && photo.photoId == id && photo.stepId == step.id) { "报告缺失照片或步骤不匹配" }
+                    photo
+                },
             )
         }
         val completedCount = reportSteps.count { it.completion != null }
@@ -60,6 +72,8 @@ object InspectionReportBuilder {
             assignee = task.assignee,
             schedule = task.schedule,
             steps = reportSteps,
+            mode = mode,
+            demo = task.demo != false,
         )
     }
 }
@@ -68,4 +82,14 @@ object InspectionReportCodec {
     private val gson = Gson()
 
     fun encode(report: InspectionReport): String = gson.toJson(report)
+
+    /** v1 server uses extra="forbid". Local archives retain all extended fields. */
+    fun encodeForUpload(report: InspectionReport): String {
+        val wire = ProtocolCodec.json(report)
+        listOf("mode", "demo", "abnormalStepCount", "shutdownStepCount", "standbyStepCount", "notApplicableStepCount")
+            .forEach(wire::remove)
+        wire.getAsJsonObject("schedule")?.remove("engineer")
+        wire.getAsJsonArray("steps").forEach { it.asJsonObject.getAsJsonObject("completion")?.remove("requestId") }
+        return gson.toJson(wire)
+    }
 }

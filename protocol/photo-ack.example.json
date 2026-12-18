@@ -1,0 +1,12 @@
+{
+  "type": "photo.ack",
+  "version": 1,
+  "messageId": "msg-photo-ack",
+  "commandId": "ack-photo-photo-0001-accepted",
+  "taskId": "task-building4-0001",
+  "sentAt": "2026-11-05T09:34:10+08:00",
+  "payload": {
+    "accepted": true,
+    "photoId": "photo-0001"
+  }
+}

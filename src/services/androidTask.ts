@@ -112,7 +112,7 @@ export function toAndroidTaskDispatch(
           date: task.schedule.date,
           timeSlot: task.schedule.time,
           shift: task.schedule.shift,
-          ...(task.schedule.engineer !== undefined ? { engineer: task.schedule.engineer } : {}),
+          ...(template.source?.page === 1 && task.schedule.engineer?.trim() ? { engineer: task.schedule.engineer.trim() } : {}),
         },
       } : {}),
     },

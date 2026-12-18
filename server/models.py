@@ -1,0 +1,189 @@
+"""Version 1 Android wire models. Never trust client-supplied summary counts."""
+from datetime import date, datetime
+import math
+import re
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+Id = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+Text = Annotated[str, Field(min_length=1, max_length=500)]
+FLAGGED = {"abnormal", "shutdown", "standby", "not_applicable"}
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Source(Model):
+    file: str
+    page: int
+    section: str
+
+
+class Template(Model):
+    id: Id
+    name: Text
+    version: int = Field(ge=1)
+    category: str | None = None
+    description: str | None = None
+    source: Source | None = None
+    assetIds: list[Id] = Field(default_factory=list)
+    timeSlots: list[str] = Field(default_factory=list)
+
+
+class Asset(Model):
+    id: Id
+    code: Text
+    name: Text
+    location: str
+
+
+class Assignee(Model):
+    id: Id
+    name: Text
+
+
+class Schedule(Model):
+    date: date
+    timeSlot: Text
+    shift: Text | None = None
+
+
+class Requirements(Model):
+    minPhotos: int = Field(default=0, ge=0, le=30)
+    resultRequired: bool = False
+    abnormalNoteRequired: bool = False
+    confirmationRequired: bool = True
+
+
+class ReadingField(Model):
+    id: Id
+    label: Text
+    kind: Literal["number", "select", "text"]
+    unit: str | None = None
+    options: list[str] = Field(default_factory=list)
+    expected: str | None = None
+    min: float | None = None
+    max: float | None = None
+    minExclusive: bool = False
+    maxExclusive: bool = False
+
+
+class Step(Model):
+    id: Id
+    type: Literal["asset_check", "photo_check", "review_submit"]
+    title: Text
+    instruction: str = Field(min_length=1, max_length=10000)
+    requirements: Requirements
+    fields: list[ReadingField] = Field(default_factory=list, max_length=100)
+
+
+class Completion(Model):
+    expectedStepId: Id
+    revision: int = Field(ge=1)
+    result: Literal["normal", "abnormal", "shutdown", "standby", "not_applicable"] | None = None
+    readings: dict[str, str] = Field(default_factory=dict)
+    note: str | None = Field(default=None, max_length=10000)
+    photoIds: list[Id] = Field(default_factory=list, max_length=30)
+    assetCode: str | None = None
+    confirmed: bool = False
+    faultTime: str | None = None
+    completedAt: datetime | None = None
+
+
+class Photo(Model):
+    photoId: Id
+    stepId: Id
+    fileName: str = Field(min_length=1, max_length=255)
+    mimeType: Literal["image/jpeg", "image/png", "image/webp"]
+    width: int = Field(gt=0, le=20000)
+    height: int = Field(gt=0, le=20000)
+    sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    sizeBytes: int = Field(gt=0, le=10 * 1024 * 1024)
+
+
+class ReportStep(Model):
+    step: Step
+    completion: Completion
+    photos: list[Photo] = Field(default_factory=list, max_length=30)
+
+
+class Report(Model):
+    schemaVersion: Literal[1]
+    taskId: Id
+    generatedAt: datetime
+    status: Literal["completed"]
+    completedStepCount: int
+    totalStepCount: int
+    flaggedStepCount: int
+    template: Template
+    asset: Asset
+    assignee: Assignee
+    schedule: Schedule | None = None
+    steps: list[ReportStep] = Field(min_length=3, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_evidence(self):
+        if self.generatedAt.utcoffset() is None:
+            raise ValueError("generatedAt 必须包含时区")
+        ids = [s.step.id for s in self.steps]
+        if len(ids) != len(set(ids)):
+            raise ValueError("步骤编号重复")
+        if [s.step.type for s in self.steps] != ["asset_check"] + ["photo_check"] * (len(ids) - 2) + ["review_submit"]:
+            raise ValueError("步骤必须为设备确认、检查项、提交记录")
+        flagged = sum(s.completion.result in FLAGGED for s in self.steps)
+        if self.completedStepCount != len(ids) or self.totalStepCount != len(ids) or self.flaggedStepCount != flagged:
+            raise ValueError("汇总数量与实际步骤不一致")
+        all_photos = set()
+        for index, item in enumerate(self.steps):
+            step, done, photos = item.step, item.completion, item.photos
+            if done.expectedStepId != step.id or done.revision != index + 1:
+                raise ValueError("步骤编号或提交顺序不一致")
+            if step.type in {"asset_check", "review_submit"} and not done.confirmed:
+                raise ValueError("未确认设备或最终记录")
+            if step.type == "asset_check" and (done.assetCode or "").strip() != self.asset.code:
+                raise ValueError("资产码不匹配")
+            photo_ids = [p.photoId for p in photos]
+            if len(photo_ids) != len(set(photo_ids)) or len(done.photoIds) != len(set(done.photoIds)) or set(photo_ids) != set(done.photoIds):
+                raise ValueError("照片元数据与步骤引用不一致")
+            if any(p.stepId != step.id or p.photoId in all_photos for p in photos):
+                raise ValueError("照片绑定了错误的步骤")
+            all_photos.update(photo_ids)
+            if len(photos) < step.requirements.minPhotos:
+                raise ValueError("步骤缺少所需照片")
+            if step.requirements.resultRequired and not done.result:
+                raise ValueError("缺少检查结果")
+            if step.requirements.abnormalNoteRequired and done.result in FLAGGED and not (done.note or "").strip():
+                raise ValueError("异常或停机状态缺少说明")
+            if done.faultTime and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", done.faultTime.strip()):
+                raise ValueError("故障时间应为 HH:mm")
+            if set(done.readings) - {f.id for f in step.fields}:
+                raise ValueError("存在未定义的检查字段")
+            if done.result in {"shutdown", "standby", "not_applicable"}:
+                continue
+            for field in step.fields:
+                raw = done.readings.get(field.id, "").strip()
+                if not raw:
+                    raise ValueError(f"缺少读数：{field.label}")
+                if field.kind == "select" and raw not in field.options:
+                    raise ValueError(f"无效选项：{field.label}")
+                outside = field.expected is not None and raw != field.expected
+                if field.kind == "number":
+                    value = float(raw)
+                    if not math.isfinite(value):
+                        raise ValueError("读数必须为有限数字")
+                    outside = outside or (field.min is not None and (value <= field.min if field.minExclusive else value < field.min))
+                    outside = outside or (field.max is not None and (value >= field.max if field.maxExclusive else value > field.max))
+                if outside and (done.result != "abnormal" or not (done.note or "").strip()):
+                    raise ValueError(f"超限读数需登记异常和说明：{field.label}")
+        return self
+
+
+class DispatchRequest(Model):
+    taskId: Id
+    templateId: Id
+    assetId: Id
+    assignee: Assignee
+    schedule: Schedule | None = None
+    deviceId: Id = "phone-01"

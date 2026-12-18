@@ -1,0 +1,15 @@
+{
+  "type": "step.complete",
+  "version": 1,
+  "messageId": "msg-step-review",
+  "commandId": "complete-task-building4-0001-review-submit-3",
+  "taskId": "task-building4-0001",
+  "sentAt": "2026-11-05T09:36:00+08:00",
+  "payload": {
+    "expectedStepId": "review-submit",
+    "revision": 3,
+    "confirmed": true,
+    "completedAt": "2026-11-05T09:36:00+08:00",
+    "requestId": "request-step-review"
+  }
+}

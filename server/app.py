@@ -1,0 +1,354 @@
+"""Central inspection service: PostgreSQL metadata + durable, verified photos."""
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import tempfile
+import uuid
+import warnings
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, UnidentifiedImageError
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from .models import Asset, DispatchRequest, Report, Step, Template
+
+ROOT = Path(__file__).resolve().parent.parent
+Image.MAX_IMAGE_PIXELS = 40_000_000
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Settings:
+    database_url: str
+    photo_root: Path
+    admin_token: str
+    device_token: str
+    device_id: str = "phone-01"
+
+    @classmethod
+    def from_env(cls):
+        return cls(os.environ["DATABASE_URL"], Path(os.environ.get("PHOTO_ROOT", "/data/photos")),
+                   os.environ["ADMIN_TOKEN"], os.environ["DEVICE_TOKEN"], os.environ.get("DEVICE_ID", "phone-01"))
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def create_app(settings: Settings | None = None):
+    settings = settings or Settings.from_env()
+    if min(len(settings.admin_token), len(settings.device_token)) < 32 or settings.admin_token == settings.device_token:
+        raise ValueError("管理员和终端必须使用不同的随机令牌（至少 32 字符）")
+
+    def db():
+        return psycopg.connect(settings.database_url, row_factory=dict_row, connect_timeout=5)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        settings.photo_root.mkdir(parents=True, exist_ok=True)
+        with db() as conn:
+            conn.execute((ROOT / "server/schema.sql").read_text())
+            catalog = json.loads((ROOT / "seed/building4-catalog.json").read_text())
+            cabinet = json.loads((ROOT / "seed/inspection-template.json").read_text())
+            basics = json.loads((ROOT / "seed/assets.json").read_text())
+            cabinet.pop("schemaVersion", None)
+            cabinet["assetIds"] = [a["id"] for a in basics["assets"]]
+            for kind, entries in [("template", [cabinet] + catalog["templates"]), ("asset", basics["assets"] + catalog["assets"])]:
+                for entry in entries:
+                    conn.execute("INSERT INTO catalog(kind,id,payload) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING", (kind, entry["id"], Jsonb(entry)))
+        yield
+
+    app = FastAPI(title="巡检服务器", version="1.0.0", lifespan=lifespan,
+                  docs_url=None, redoc_url=None, openapi_url=None)
+
+    def principal(authorization: str = Header(default="")):
+        candidate = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
+        if hmac.compare_digest(candidate.encode(), settings.admin_token.encode()):
+            return "admin"
+        if hmac.compare_digest(candidate.encode(), settings.device_token.encode()):
+            return settings.device_id
+        raise HTTPException(401, "缺少或无效的访问令牌", headers={"WWW-Authenticate": "Bearer"})
+
+    def admin(actor=Depends(principal)):
+        if actor != "admin":
+            raise HTTPException(403, "需要管理员权限")
+        return actor
+
+    def device(actor=Depends(principal)):
+        if actor == "admin":
+            raise HTTPException(403, "请使用终端令牌")
+        return actor
+
+    @app.middleware("http")
+    async def limits(request, call_next):
+        # Bound chunked requests as well as Content-Length before JSON decoding.
+        if request.method in {"POST", "PUT"}:
+            limit = 10 * 1024 * 1024 if request.method == "PUT" and "/photos/" in request.url.path else 2 * 1024 * 1024
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > limit:
+                    return JSONResponse({"detail": "请求超过大小限制"}, status_code=413)
+                body.extend(chunk)
+            request._body = bytes(body)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' blob:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        return response
+
+    @app.exception_handler(psycopg.OperationalError)
+    async def unavailable(_request, _error):
+        log.error("Database unavailable")
+        return JSONResponse({"detail": "数据库暂不可用，请重试"}, status_code=503)
+
+    def audit(conn, actor, task_id, action):
+        conn.execute("INSERT INTO audit_events(actor,task_id,action) VALUES(%s,%s,%s)", (actor, task_id, action))
+
+    def owned_report(conn, task_id, actor, lock=False):
+        row = conn.execute("SELECT * FROM reports WHERE task_id=%s" + (" FOR UPDATE" if lock else ""), (task_id,)).fetchone()
+        if not row or (actor != "admin" and row["device_id"] != actor):
+            raise HTTPException(404, "报告不存在")
+        return row
+
+    def receipt(conn, task_id):
+        row = conn.execute("SELECT task_id,state,received_at,finalized_at FROM reports WHERE task_id=%s", (task_id,)).fetchone()
+        row["missingPhotoIds"] = [p["photo_id"] for p in conn.execute("SELECT photo_id FROM photos WHERE task_id=%s AND uploaded_at IS NULL ORDER BY photo_id", (task_id,))]
+        return row
+
+    @app.get("/healthz")
+    def health():
+        with db() as conn:
+            conn.execute("SELECT 1")
+        return {"status": "ok"}
+
+    @app.get("/api/inspection/catalog")
+    def catalog(_actor=Depends(principal)):
+        with db() as conn:
+            rows = conn.execute("SELECT kind,payload FROM catalog ORDER BY id").fetchall()
+        return {"templates": [r["payload"] for r in rows if r["kind"] == "template"],
+                "assets": [r["payload"] for r in rows if r["kind"] == "asset"], "deviceId": settings.device_id}
+
+    @app.post("/api/inspection/tasks")
+    def dispatch(body: DispatchRequest, response: Response, actor=Depends(admin)):
+        if body.deviceId != settings.device_id:
+            raise HTTPException(422, "未配置该终端")
+        with db() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (body.deviceId,))
+            original = conn.execute("SELECT * FROM tasks WHERE id=%s", (body.taskId,)).fetchone()
+            request_data = body.model_dump(mode="json")
+            if original:
+                if original["request"] != request_data:
+                    raise HTTPException(409, "同一任务编号的下发内容不一致")
+                return original["envelope"]
+            if conn.execute("SELECT 1 FROM tasks WHERE device_id=%s AND status <> 'completed'", (body.deviceId,)).fetchone():
+                raise HTTPException(409, "终端已有未完成任务")
+            template_row = conn.execute("SELECT payload FROM catalog WHERE kind='template' AND id=%s", (body.templateId,)).fetchone()
+            asset_row = conn.execute("SELECT payload FROM catalog WHERE kind='asset' AND id=%s", (body.assetId,)).fetchone()
+            if not template_row or not asset_row:
+                raise HTTPException(422, "模板或设备不存在")
+            template_data = template_row["payload"].copy()
+            steps = [Step.model_validate(s).model_dump(mode="json", exclude_none=True) for s in template_data.pop("steps")]
+            template = Template.model_validate(template_data)
+            asset_data = asset_row["payload"].copy()
+            asset_data.pop("type", None)
+            asset = Asset.model_validate(asset_data)
+            if template.assetIds and asset.id not in template.assetIds:
+                raise HTTPException(422, "设备不属于所选模板")
+            if template.timeSlots and (body.schedule is None or body.schedule.timeSlot not in template.timeSlots):
+                raise HTTPException(422, "请选择模板规定的巡检时段")
+            # Validate new assignments only. Retries and old snapshots retain the original payload.
+            if not body.assignee.name.strip():
+                raise HTTPException(422, "请填写执行人姓名")
+            if body.schedule and (body.schedule.shift not in {"白班", "夜班"} or
+                                  not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", body.schedule.timeSlot)):
+                raise HTTPException(422, "请选择白班或夜班并填写 HH:mm 巡检时段")
+            payload = {"template": template.model_dump(mode="json", exclude_none=True), "asset": asset.model_dump(),
+                       "assignee": body.assignee.model_dump(), "steps": steps}
+            if body.schedule:
+                payload["schedule"] = body.schedule.model_dump(mode="json", exclude_none=True)
+            envelope = {"type": "task.dispatch", "version": 1, "messageId": str(uuid.uuid4()),
+                        "commandId": f"cmd-dispatch-{body.taskId}", "taskId": body.taskId,
+                        "sentAt": datetime.now(timezone.utc).isoformat(), "deviceId": body.deviceId, "payload": payload}
+            conn.execute("INSERT INTO tasks(id,device_id,request,envelope) VALUES(%s,%s,%s,%s)", (body.taskId, body.deviceId, Jsonb(request_data), Jsonb(envelope)))
+            audit(conn, actor, body.taskId, "task.dispatched")
+            response.status_code = 201
+            return envelope
+
+    @app.get("/api/inspection/tasks")
+    def tasks(_actor=Depends(admin), limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0)):
+        with db() as conn:
+            return conn.execute("SELECT id,device_id,status,created_at,received_at,completed_at,envelope FROM tasks ORDER BY created_at DESC LIMIT %s OFFSET %s", (limit, offset)).fetchall()
+
+    @app.get("/api/inspection/tasks/next")
+    def next_task(actor=Depends(device)):
+        # Keep returning the same task until its full report is archived.
+        # A lost response or phone restart must not consume a queued task.
+        with db() as conn:
+            task = conn.execute("SELECT envelope FROM tasks WHERE device_id=%s AND status <> 'completed' ORDER BY created_at LIMIT 1", (actor,)).fetchone()
+        return task["envelope"] if task else Response(status_code=204)
+
+    @app.post("/api/inspection/tasks/{task_id}/ack")
+    def ack(task_id: str, actor=Depends(device)):
+        with db() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE id=%s AND device_id=%s FOR UPDATE", (task_id, actor)).fetchone()
+            if not task:
+                raise HTTPException(404, "任务不存在")
+            if task["status"] == "queued":
+                conn.execute("UPDATE tasks SET status='received',received_at=now() WHERE id=%s", (task_id,))
+                audit(conn, actor, task_id, "task.received")
+        return {"accepted": True}
+
+    @app.post("/api/inspection/reports")
+    def receive_report(body: Report, response: Response, idempotency_key: str = Header(default=""), actor=Depends(device)):
+        if idempotency_key != body.taskId:
+            raise HTTPException(422, "Idempotency-Key 必须等于 taskId")
+        data = body.model_dump(mode="json", exclude_none=True)
+        digest = hashlib.sha256(canonical(data)).hexdigest()
+        with db() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (body.taskId,))
+            previous = conn.execute("SELECT * FROM reports WHERE task_id=%s", (body.taskId,)).fetchone()
+            if previous:
+                if previous["device_id"] != actor or previous["digest"] != digest:
+                    raise HTTPException(409, "同一任务编号已收到不同报告")
+                return receipt(conn, body.taskId)
+            task = conn.execute("SELECT * FROM tasks WHERE id=%s", (body.taskId,)).fetchone()
+            if task:
+                if task["device_id"] != actor:
+                    raise HTTPException(403, "任务不属于该终端")
+                snapshot = task["envelope"]["payload"]
+                if any(data.get(k) != snapshot.get(k) for k in ["template", "asset", "assignee", "schedule"]) or [s["step"] for s in data["steps"]] != snapshot["steps"]:
+                    raise HTTPException(409, "报告与服务器下发的任务快照不一致")
+            # Unknown task ids are accepted for existing offline/file-import workflows.
+            conn.execute("INSERT INTO reports(task_id,device_id,payload,digest) VALUES(%s,%s,%s,%s)", (body.taskId, actor, Jsonb(data), digest))
+            for item in body.steps:
+                for photo in item.photos:
+                    conn.execute("INSERT INTO photos(task_id,photo_id,step_id,metadata) VALUES(%s,%s,%s,%s)", (body.taskId, photo.photoId, photo.stepId, Jsonb(photo.model_dump())))
+            audit(conn, actor, body.taskId, "report.received")
+            response.status_code = 201
+            return receipt(conn, body.taskId)
+
+    def save_photo(task_id, photo_id, actor, data, content_type):
+        with db() as conn:
+            owned_report(conn, task_id, actor, lock=True)
+            row = conn.execute("SELECT * FROM photos WHERE task_id=%s AND photo_id=%s", (task_id, photo_id)).fetchone()
+            if not row:
+                raise HTTPException(404, "报告未声明该照片")
+            meta = row["metadata"]
+            digest = hashlib.sha256(data).hexdigest()
+            if len(data) != meta["sizeBytes"] or digest != meta["sha256"].lower():
+                raise HTTPException(422, "照片大小或 SHA-256 校验失败")
+            if content_type != meta["mimeType"]:
+                raise HTTPException(422, "照片 Content-Type 不匹配")
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", Image.DecompressionBombWarning)
+                    with Image.open(io.BytesIO(data)) as picture:
+                        if Image.MIME.get(picture.format) != meta["mimeType"] or picture.size != (meta["width"], meta["height"]):
+                            raise HTTPException(422, "实际图片格式或尺寸不匹配")
+                        picture.verify()
+                    with Image.open(io.BytesIO(data)) as picture:
+                        picture.load()
+            except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+                raise HTTPException(422, "图片无法安全解码") from None
+            # Immutable, content-addressed path; client filenames are never filesystem paths.
+            key = f"{digest[:2]}/{digest}"
+            destination = settings.photo_root / key
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as tmp:
+                temp_path = Path(tmp.name)
+                try:
+                    tmp.write(data)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.replace(temp_path, destination)
+                    directory_fd = os.open(destination.parent, os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                finally:
+                    temp_path.unlink(missing_ok=True)
+            if row["uploaded_at"] is None:
+                conn.execute("UPDATE photos SET storage_key=%s,uploaded_at=now() WHERE task_id=%s AND photo_id=%s", (key, task_id, photo_id))
+                audit(conn, actor, task_id, "photo.stored:" + photo_id)
+            return {"photoId": photo_id, "sha256": digest, "stored": True}
+
+    @app.put("/api/inspection/reports/{task_id}/photos/{photo_id}")
+    async def upload_photo(task_id: str, photo_id: str, request: Request, actor=Depends(device)):
+        data = await request.body()
+        return await run_in_threadpool(save_photo, task_id, photo_id, actor, data, request.headers.get("content-type", "").split(";")[0])
+
+    def verified_photo(row):
+        meta = row["metadata"]
+        digest = meta["sha256"].lower()
+        if row["storage_key"] != f"{digest[:2]}/{digest}":
+            raise HTTPException(503, "照片存储记录不匹配，需重新上传")
+        try:
+            with (settings.photo_root / row["storage_key"]).open("rb") as file:
+                data = file.read(meta["sizeBytes"] + 1)
+        except OSError:
+            raise HTTPException(503, "照片文件不可用，需重新上传") from None
+        if len(data) != meta["sizeBytes"] or hashlib.sha256(data).hexdigest() != digest:
+            raise HTTPException(503, "照片文件校验失败，需重新上传")
+        return data
+
+    @app.post("/api/inspection/reports/{task_id}/finalize")
+    def finalize(task_id: str, actor=Depends(device)):
+        with db() as conn:
+            row = owned_report(conn, task_id, actor, lock=True)
+            missing = receipt(conn, task_id)["missingPhotoIds"]
+            if missing:
+                raise HTTPException(409, {"message": "照片尚未全部上传", "missingPhotoIds": missing})
+            for photo in conn.execute("SELECT storage_key,metadata FROM photos WHERE task_id=%s", (task_id,)):
+                verified_photo(photo)
+            if row["state"] != "complete":
+                conn.execute("UPDATE reports SET state='complete',finalized_at=now() WHERE task_id=%s", (task_id,))
+                conn.execute("UPDATE tasks SET status='completed',completed_at=now() WHERE id=%s", (task_id,))
+                audit(conn, actor, task_id, "report.finalized")
+            return receipt(conn, task_id)
+
+    @app.get("/api/inspection/reports")
+    def reports(_actor=Depends(admin), limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0)):
+        with db() as conn:
+            return conn.execute("""SELECT task_id,device_id,state,received_at,finalized_at,
+                payload->'template' AS template,payload->'asset' AS asset,payload->'assignee' AS assignee,
+                payload->'flaggedStepCount' AS flagged_step_count,
+                (SELECT count(*) FROM photos p WHERE p.task_id=r.task_id) AS photo_count,
+                (SELECT count(*) FROM photos p WHERE p.task_id=r.task_id AND uploaded_at IS NOT NULL) AS uploaded_photo_count
+                FROM reports r ORDER BY received_at DESC LIMIT %s OFFSET %s""", (limit, offset)).fetchall()
+
+    @app.get("/api/inspection/reports/{task_id}")
+    def report_detail(task_id: str, actor=Depends(principal)):
+        with db() as conn:
+            row = owned_report(conn, task_id, actor)
+            return {**receipt(conn, task_id), "report": row["payload"], "events": conn.execute("SELECT action,occurred_at FROM audit_events WHERE task_id=%s ORDER BY id", (task_id,)).fetchall()}
+
+    @app.get("/api/inspection/reports/{task_id}/photos/{photo_id}")
+    def download_photo(task_id: str, photo_id: str, actor=Depends(principal)):
+        with db() as conn:
+            owned_report(conn, task_id, actor)
+            row = conn.execute("SELECT * FROM photos WHERE task_id=%s AND photo_id=%s AND uploaded_at IS NOT NULL", (task_id, photo_id)).fetchone()
+        if not row:
+            raise HTTPException(404, "照片尚未上传")
+        return Response(verified_photo(row), media_type=row["metadata"]["mimeType"])
+
+    @app.get("/api/openapi.json")
+    def schema(_actor=Depends(admin)):
+        return app.openapi()
+
+    app.mount("/", StaticFiles(directory=ROOT / "server/static", html=True), name="console")
+    return app

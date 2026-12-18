@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>智能穿戴巡检 · 服务器管理台</title><link rel="stylesheet" href="/console.css"><script type="module" src="/console.js"></script></head>
+<body>
+<header><div><h1>智能穿戴巡检</h1><p>服务器管理台 · 任务下发与现场记录归档</p></div><span id="connection" role="status">尚未连接</span></header>
+<main>
+<section id="login"><h2>连接服务器</h2><form id="login-form"><label>管理员访问令牌<input id="token" type="password" autocomplete="off" required></label><button>连接</button></form><p>使用部署时生成的管理员令牌。终端令牌仅用于手机领取任务和上传记录。</p></section>
+<p id="notice" role="status"></p>
+<div id="workspace" hidden>
+<nav><button id="refresh" class="secondary">刷新记录</button><button id="logout" class="secondary">退出</button><span>每 10 秒更新服务器记录</span></nav>
+<div class="layout">
+<section><h2>下发巡检任务</h2><form id="dispatch-form">
+<label>巡检模板<select id="template" required></select></label>
+<label>巡检对象<select id="asset" required></select></label>
+<label>执行人<input id="assignee" placeholder="填写现场执行人姓名" maxlength="100" required></label>
+<div class="pair"><label>巡检日期<input id="date" type="date" required></label>
+<label>计划时段<select id="slot" required></select></label>
+<label hidden>计划时段<input id="custom-slot" type="time" required disabled></label></div>
+<label>班次<select id="shift" required><option>白班</option><option>夜班</option></select></label>
+<p id="template-summary"></p><button id="dispatch-submit">下发到手机</button>
+<p>手机点击“领取服务器任务”，连接眼镜后开始巡检。每个手机同时执行一个任务。</p>
+</form></section>
+<section><h2>任务记录</h2><p>“手机已领取”表示任务已存入手机；完成归档需要报告与全部照片到达服务器。</p><div class="table-wrap"><table><thead><tr><th>任务 / 对象</th><th>执行人</th><th>状态</th><th>创建时间</th></tr></thead><tbody id="tasks"></tbody></table></div></section>
+</div>
+<section><h2>巡检报告</h2><p>照片上传未完成的报告会显示“等待照片”，不会计为已归档。列表展示最近 100 条记录。</p><div class="table-wrap"><table><thead><tr><th>任务 / 对象</th><th>执行人</th><th>归档状态</th><th>照片</th><th>异常 / 特殊状态</th><th>操作</th></tr></thead><tbody id="reports"></tbody></table></div></section>
+<section id="report" hidden><div class="report-actions"><button id="close-report" class="secondary">关闭报告</button><button id="export-report" class="secondary">导出 JSON</button><button id="print-report">打印报告</button></div><div id="report-content"></div></section>
+</div>
+</main><footer>眼镜负责采集 · 手机负责传输与离线缓存 · 服务器保存任务、报告和照片</footer>
+</body></html>

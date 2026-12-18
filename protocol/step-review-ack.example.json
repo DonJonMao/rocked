@@ -1,0 +1,14 @@
+{
+  "type": "step.ack",
+  "version": 1,
+  "messageId": "msg-step-review-ack",
+  "commandId": "ack-step-task-building4-0001-review-submit-3-accepted",
+  "taskId": "task-building4-0001",
+  "sentAt": "2026-11-05T09:36:00+08:00",
+  "payload": {
+    "expectedStepId": "review-submit",
+    "revision": 3,
+    "accepted": true,
+    "requestId": "request-step-review"
+  }
+}

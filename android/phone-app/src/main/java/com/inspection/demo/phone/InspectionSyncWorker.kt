@@ -3,10 +3,21 @@ package com.inspection.demo.phone
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import androidx.work.Worker
 import com.inspection.demo.protocol.ReportSyncPolicy
 
+/** Recovery schedules the same unique uploader; it never uploads concurrently. */
+class InspectionSyncRecoveryWorker(appContext: Context, workerParams: WorkerParameters) : Worker(appContext, workerParams) {
+    override fun doWork(): Result {
+        if (BuildConfig.REPORT_SYNC_URL.isNotBlank() && SyncSession.token() != null)
+            InspectionSyncScheduler.enqueueConfigured(applicationContext, recovery = true)
+        return Result.success()
+    }
+}
+
 /**
- * Uploads due report snapshots when an HTTPS endpoint is configured. The queue
+ * Uploads due report snapshots and photos, then waits for the final archive
+ * receipt when an HTTPS endpoint is configured. The queue
  * remains entirely local when REPORT_SYNC_URL is blank; this is intentional for
  * offline demos and prevents accidental requests to an unknown server.
  */
@@ -17,36 +28,66 @@ class InspectionSyncWorker(
     override suspend fun doWork(): Result {
         val endpoint = BuildConfig.REPORT_SYNC_URL.trim()
         if (endpoint.isBlank()) return Result.success()
+        val token = SyncSession.token() ?: return Result.success()
+        return try {
+            upload(endpoint, token)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
+
+    private suspend fun upload(endpoint: String, token: String): Result {
         val store = PhoneSyncStore(applicationContext)
         if (!store.recoverStaleSending()) return Result.retry()
         val dueEntries = store.due().take(MAX_BATCH_SIZE)
 
         for (entry in dueEntries) {
-            if (!store.markSending(entry.reportId)) return Result.retry()
-            when (val result = ReportUploadHttpClient.upload(endpoint, BuildConfig.REPORT_SYNC_TOKEN, entry)) {
+            if (token != SyncSession.token()) return Result.success()
+            val started = System.currentTimeMillis()
+            if (!store.markSending(entry.reportId, started)) return Result.retry()
+            when (val result = InspectionServerClient.uploadBundle(
+                endpoint, token, entry,
+                java.io.File(applicationContext.filesDir, "photos"),
+            )) {
                 ReportUploadResult.Success -> {
-                    // The server accepted the idempotent request. Keep the
+                    // The server archived the report and all photo bytes. Keep the
                     // WorkManager run alive until the local acknowledgement is
                     // durable, otherwise a DB failure could strand the entry
                     // in `sending` without another scheduled attempt.
-                    if (!store.markSucceeded(entry.reportId)) return Result.retry()
+                    if (!store.markSucceeded(entry.reportId, started)) return Result.retry()
                 }
                 is ReportUploadResult.Retry -> {
-                    if (!store.markFailed(entry.reportId, result.reason)) return Result.retry()
+                    if (!store.markFailed(entry.reportId, result.reason, started)) return Result.retry()
                     return Result.retry()
                 }
                 is ReportUploadResult.PermanentFailure -> {
-                    if (!store.markRejected(entry.reportId, result.reason)) return Result.retry()
+                    if (!store.markRejected(entry.reportId, result.reason, started)) return Result.retry()
                 }
             }
         }
-        // A restart recovery or backoff can leave no entries due *now* while
-        // still requiring another wake-up. Ending unique work here would leave
-        // those reports stranded until the next user action or task completion.
+        // Backoff and interrupted in-flight entries still require a future wake-up.
         return if (ReportSyncPolicy.requiresRetry(store.load())) Result.retry() else Result.success()
     }
 
     private companion object {
         const val MAX_BATCH_SIZE = 10
+    }
+}
+
+/** Enter a short-lived device token on the phone. Never include it in the APK, prefs or work data. */
+internal object SyncSession {
+    private var value: String? = null
+    private var expires = 0L
+
+    @Synchronized fun update(input: String) {
+        value = input.trim().takeIf { it.isNotEmpty() }
+        expires = android.os.SystemClock.elapsedRealtime() + 8L * 60 * 60 * 1000
+    }
+
+    @Synchronized fun token(): String? {
+        if (android.os.SystemClock.elapsedRealtime() >= expires) value = null
+        return value
     }
 }

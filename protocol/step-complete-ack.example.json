@@ -1,0 +1,14 @@
+{
+  "type": "step.ack",
+  "version": 1,
+  "messageId": "msg-step-complete-ack",
+  "commandId": "ack-step-task-building4-0001-chiller-pressure-2-accepted",
+  "taskId": "task-building4-0001",
+  "sentAt": "2026-11-05T09:35:12+08:00",
+  "payload": {
+    "expectedStepId": "chiller-pressure",
+    "revision": 2,
+    "accepted": true,
+    "requestId": "request-step-complete"
+  }
+}

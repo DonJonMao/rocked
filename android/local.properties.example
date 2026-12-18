@@ -1,26 +1,21 @@
-# Copy this file to android/local.properties and replace every placeholder
-# before building a field package. Never commit the copied local.properties.
+# Copy only sdk.dir to local.properties. Put the following optional
+# deployment settings in a separate ignored file android/inspection.properties.
+# Explicitly use -PfieldConfig=inspection.properties for a private build.
 sdk.dir=/absolute/path/to/Android/sdk
 
-# Rokid Enterprise credentials supplied by the device vendor.
+# The phone app needs both values for enterprise device pairing.
 rokid.appId=
 rokid.appSecret=
-# Must match the client ID registered for the Glass3/phone pair.
-# Leave blank to use the demo default: InspectionGlass.
 rokid.clientId=InspectionGlass
-
-# Optional production report endpoint. It must be HTTPS; leave blank for an
-# offline-only demo. The token is sent as a Bearer token when provided.
+# Optional HTTPS URL. Supply a short-lived access token in the app itself.
 inspection.syncUrl=
-inspection.syncToken=
 
-# Optional: use the package names registered for the enterprise SDK account.
+# Optional enterprise application IDs.
 # android.phoneApplicationId=com.example.inspection.phone
 # android.glassApplicationId=com.example.inspection.glass
 
-# Optional: enterprise Release signing. All four keys must be provided
-# together; storeFile is resolved relative to the android/ project directory
-# unless an absolute path is used. Keep this file free of real passwords.
+# Supply all four values together for a signed Release. The expected
+# certificate SHA-256 is supplied independently to the packaging tool.
 # android.signing.storeFile=/absolute/path/to/enterprise-release.jks
 # android.signing.storePassword=
 # android.signing.keyAlias=

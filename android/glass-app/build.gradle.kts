@@ -5,8 +5,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Only an explicit -PfieldConfig=... on this invocation may embed field settings.
+// Keep the SDK locator in local.properties separate from deployment secrets.
+val fieldConfig = gradle.startParameter.projectProperties["fieldConfig"]?.takeIf(String::isNotBlank)
 val localSecrets = Properties().apply {
-    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+    fieldConfig?.let { rootProject.file(it).inputStream().use { input -> load(input) } }
 }
 
 fun buildConfigString(key: String): String {
@@ -36,13 +39,22 @@ if (signingConfigured && signingValues.any(String::isBlank)) {
 android {
     namespace = "com.inspection.demo.glass"
     compileSdk = 34
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all { test ->
+            test.maxHeapSize = "1536m"
+            // Robolectric emulates ParcelFileDescriptor in the MediaStore test on JDK 17.
+            test.jvmArgs("--add-opens=java.base/java.io=ALL-UNNAMED")
+            System.getenv("ROBOLECTRIC_JARS")?.let { test.systemProperty("robolectric.dependency.dir", it) }
+        }
+    }
 
     defaultConfig {
         applicationId = glassApplicationId
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         buildConfigField("String", "ROKID_CLIENT_ID", buildConfigString("rokid.clientId"))
     }
     compileOptions {
@@ -75,6 +87,8 @@ android {
 }
 
 dependencies {
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("junit:junit:4.13.2")
     implementation(project(":protocol"))
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.13.1")

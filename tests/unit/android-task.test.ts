@@ -25,6 +25,11 @@ describe('Android task.dispatch export', () => {
     expect(JSON.parse(toAndroidTaskDispatchJson(state.tasks[0])).payload.schedule.engineer).toBe('王工');
     const withoutEngineer = { ...state.tasks[0], schedule: { ...state.tasks[0].schedule!, engineer: undefined } };
     expect(JSON.parse(toAndroidTaskDispatchJson(withoutEngineer)).payload.schedule).not.toHaveProperty('engineer');
+    const snapshot = state.tasks[0];
+    const blank = { ...snapshot, schedule: { ...snapshot.schedule!, engineer: '   ' } };
+    expect(toAndroidTaskDispatch(blank).payload.schedule).not.toHaveProperty('engineer');
+    const otherSheet = { ...snapshot.templateSnapshot, source: { ...snapshot.templateSnapshot.source!, page: 2 } };
+    expect(toAndroidTaskDispatch({ ...snapshot, templateSnapshot: otherSheet }).payload.schedule).not.toHaveProperty('engineer');
   });
 
   it('emits valid JSON without browser-only task fields', () => {

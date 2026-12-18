@@ -1,5 +1,7 @@
 package com.inspection.demo.phone
 
+import com.inspection.demo.protocol.ProtocolCodec
+import com.inspection.demo.protocol.TaskAckPayload
 import com.inspection.demo.protocol.ProtocolCommandIds
 import com.inspection.demo.protocol.ProtocolEnvelope
 import com.inspection.demo.protocol.TaskDispatchPayload
@@ -10,7 +12,8 @@ class DispatchRetryController(
     private val send: (Task) -> Unit,
     private val schedule: (delayMs: Long, callback: () -> Unit) -> Unit,
     private val cancel: () -> Unit,
-    private val retryDelayMs: Long = 8_000L,
+    private val retryDelayMs: Long = 4_000L,
+    private val expired: () -> Unit = {},
 ) {
     data class Task(val taskId: String, val payload: TaskDispatchPayload, val completed: Boolean = false)
 
@@ -22,7 +25,7 @@ class DispatchRetryController(
         require(retryDelayMs > 0L)
     }
 
-    /** Send the current saved task once, then retry at a bounded frequency until accepted. */
+    /** Send the current saved task once, then retry up to three times with exponential backoff. */
     fun start() {
         if (closed) return
         val task = loadCurrent()
@@ -34,18 +37,22 @@ class DispatchRetryController(
         if (targetTaskId == task.taskId) return
         stop()
         targetTaskId = task.taskId
-        sendAndSchedule(task, generation)
+        sendAndSchedule(task, generation, 0)
     }
 
-    /** Rejections are temporary (the glasses may still be confirming their previous task). */
+    /** Return true only for a matching, well-formed reply. A temporary refusal keeps one timer alive. */
     fun onAcknowledgement(envelope: ProtocolEnvelope): Boolean {
         val target = targetTaskId ?: return false
         if (closed || envelope.version != 1 || envelope.type != "task.ack" || envelope.taskId != target) return false
-        if (envelope.commandId != ProtocolCommandIds.taskAck(target, true)) return false
-        val accepted = envelope.payload.get("accepted") ?: return false
-        if (!accepted.isJsonPrimitive || !accepted.asJsonPrimitive.isBoolean || !accepted.asBoolean) return false
-        stop()
+        val ack = runCatching { ProtocolCodec.payload(envelope, TaskAckPayload::class.java) as TaskAckPayload }
+            .getOrNull() ?: return false
+        if (envelope.commandId != ProtocolCommandIds.taskAck(target, ack.accepted)) return false
+        if (ack.accepted || !ack.retryable) stop()
         return true
+    }
+
+    fun confirmedByStep(taskId: String) {
+        if (targetTaskId == taskId) stop()
     }
 
     /** Invalidate callbacks that were already posted when the Activity was destroyed. */
@@ -55,18 +62,23 @@ class DispatchRetryController(
         stop()
     }
 
-    private fun stop() {
+    fun stop() {
         generation++
         targetTaskId = null
         cancel()
     }
 
-    private fun sendAndSchedule(task: Task, ticket: Long) {
+    private fun sendAndSchedule(task: Task, ticket: Long, attempt: Int) {
+        if (attempt >= 4) {
+            stop()
+            expired()
+            return
+        }
         // The transport reports send failures itself. A synchronous throw must
         // still leave a retry scheduled, just like a lost ACK does.
         runCatching { send(task) }
         if (!isCurrent(task.taskId, ticket)) return
-        schedule(retryDelayMs) {
+        schedule(retryDelayMs shl attempt) {
             if (!isCurrent(task.taskId, ticket)) return@schedule
             // Consume this timer so duplicate/late delivery cannot create a
             // second retry chain, even if cancel cannot retract a queued call.
@@ -75,7 +87,7 @@ class DispatchRetryController(
             if (next == null || next.completed || next.taskId != task.taskId) {
                 stop()
             } else {
-                sendAndSchedule(next, generation)
+                sendAndSchedule(next, generation, attempt + 1)
             }
         }
     }

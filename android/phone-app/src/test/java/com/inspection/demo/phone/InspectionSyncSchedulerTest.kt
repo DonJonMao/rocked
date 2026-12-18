@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit
 /** Tests the real unique-work graph; uploads and Android devices are not used. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
+@org.robolectric.annotation.ConscryptMode(org.robolectric.annotation.ConscryptMode.Mode.OFF)
 class InspectionSyncSchedulerTest {
     private lateinit var context: Context
     private lateinit var workManager: WorkManager
@@ -35,6 +36,7 @@ class InspectionSyncSchedulerTest {
 
     @Before
     fun setUp() {
+        installSqliteForLinuxArm()
         context = RuntimeEnvironment.getApplication()
         val configuration = Configuration.Builder()
             .setExecutor(SynchronousExecutor())
@@ -61,14 +63,14 @@ class InspectionSyncSchedulerTest {
 
     @Test
     fun reportEnqueuedWhileCurrentWorkerFinishesGetsASerialSuccessor() {
-        InspectionSyncScheduler.enqueue(context)
+        InspectionSyncScheduler.enqueueConfigured(context)
         val firstId = infos().single().id
         val first = start(firstId)
         assertEquals(WorkInfo.State.RUNNING, state(firstId))
 
         // The worker has made its last queue read but has not returned success.
         // KEEP would discard this new wake-up, stranding the newly saved report.
-        InspectionSyncScheduler.enqueue(context)
+        InspectionSyncScheduler.enqueueConfigured(context)
         val successor = infos().single { it.id != firstId }
         assertEquals(WorkInfo.State.BLOCKED, successor.state)
         assertEquals(0, started.size)
@@ -83,18 +85,31 @@ class InspectionSyncSchedulerTest {
 
     @Test
     fun cancelledSyncChainDoesNotCancelTheNextReportWakeup() {
-        InspectionSyncScheduler.enqueue(context)
+        InspectionSyncScheduler.enqueueConfigured(context)
         val cancelledId = infos().single().id
         start(cancelledId)
         workManager.cancelUniqueWork(WORK_NAME).result.get(5, TimeUnit.SECONDS)
         assertEquals(WorkInfo.State.CANCELLED, state(cancelledId))
 
-        InspectionSyncScheduler.enqueue(context)
+        InspectionSyncScheduler.enqueueConfigured(context)
         val replacement = infos().single { !it.state.isFinished }
         assertNotEquals(cancelledId, replacement.id)
         val worker = start(replacement.id)
         worker.finish(ListenableWorker.Result.success())
         assertEquals(WorkInfo.State.SUCCEEDED, state(replacement.id))
+    }
+
+    @Test
+    fun periodicSweepDoesNotAppendWhileAnUploadIsAlreadyRunning() {
+        InspectionSyncScheduler.enqueueConfigured(context)
+        val id = infos().single().id
+        val first = start(id)
+        InspectionSyncScheduler.enqueueConfigured(context, recovery = true)
+        assertEquals(listOf(id), infos().map { it.id })
+        assertEquals(WorkInfo.State.RUNNING, state(id))
+        assertEquals(1, workManager.getWorkInfosForUniqueWork("$WORK_NAME-recovery").get(5, TimeUnit.SECONDS).size)
+        first.finish(ListenableWorker.Result.success())
+        assertEquals(WorkInfo.State.SUCCEEDED, state(id))
     }
 
     private fun infos(): List<WorkInfo> =

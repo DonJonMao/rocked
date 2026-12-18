@@ -1,0 +1,16 @@
+{
+  "type": "step.complete",
+  "version": 1,
+  "messageId": "msg-step-asset",
+  "commandId": "complete-task-building4-0001-asset-confirm-1",
+  "taskId": "task-building4-0001",
+  "sentAt": "2026-11-05T09:31:00+08:00",
+  "payload": {
+    "expectedStepId": "asset-confirm",
+    "revision": 1,
+    "assetCode": "B4-CHILLER-1",
+    "confirmed": true,
+    "completedAt": "2026-11-05T09:31:00+08:00",
+    "requestId": "request-step-asset"
+  }
+}

@@ -58,7 +58,7 @@ class ProtocolWorkflowTest {
             asset = InspectionAsset("asset-1", "B4-A-001", "冷水机组 1", "四号楼机房"),
             assignee = InspectionAssignee("worker-1", "张工"),
             steps = steps,
-            schedule = InspectionSchedule("2026-11-06", "10:00", "常规班"),
+            schedule = InspectionSchedule("2026-11-06", "10:00", "白班"),
         )
         assertTrue(TaskGuard.validateDispatch(task).isEmpty())
 
@@ -120,7 +120,7 @@ class ProtocolWorkflowTest {
             "photo.upload",
             taskId,
             "photo-$photoId",
-            ProtocolCodec.json(PhotoUploadPayload(photoId, step.id, "photo-1.jpg", "image/jpeg", 1280, 720)),
+            ProtocolCodec.json(PhotoUploadPayload(photoId, step.id, "photo-1.jpg", "image/jpeg", 1280, 720, "a".repeat(64), 200L)),
         )
         val photoAck = phone.receive(photoUpload)
         assertEquals("photo.ack", photoAck.type)

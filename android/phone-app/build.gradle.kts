@@ -1,3 +1,4 @@
+import java.net.URI
 import java.util.Properties
 
 plugins {
@@ -6,8 +7,18 @@ plugins {
     id("org.jetbrains.kotlin.kapt")
 }
 
+// Only an explicit -PfieldConfig=... on this invocation may embed field settings.
+// Keep the SDK locator in local.properties separate from deployment secrets.
+val fieldConfig = gradle.startParameter.projectProperties["fieldConfig"]?.takeIf(String::isNotBlank)
 val localSecrets = Properties().apply {
-    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+    fieldConfig?.let { rootProject.file(it).inputStream().use { input -> load(input) } }
+}
+localSecrets.getProperty("inspection.syncUrl")?.takeIf(String::isNotBlank)?.let { endpoint ->
+    val uri = runCatching { URI(endpoint) }.getOrNull()
+    require(uri != null && uri.scheme == "https" && !uri.host.isNullOrBlank() && uri.userInfo == null &&
+        uri.query == null && uri.fragment == null && uri.path.endsWith("/reports")) {
+        "inspection.syncUrl must be HTTPS without credentials, query or fragment and end in /reports"
+    }
 }
 
 fun buildConfigString(key: String): String {
@@ -38,18 +49,31 @@ if (signingConfigured && signingValues.any(String::isBlank)) {
 android {
     namespace = "com.inspection.demo.phone"
     compileSdk = 34
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all { test ->
+            test.maxHeapSize = "1536m"
+            System.getenv("ROBOLECTRIC_JARS")?.let { test.systemProperty("robolectric.dependency.dir", it) }
+            System.getenv("SQLITE4JAVA_DIR")?.let { test.systemProperty("robolectric.sqliteMode", "LEGACY") }
+        }
+    }
 
     defaultConfig {
         applicationId = phoneApplicationId
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         buildConfigField("String", "ROKID_APP_ID", buildConfigString("rokid.appId"))
         buildConfigField("String", "ROKID_APP_SECRET", buildConfigString("rokid.appSecret"))
         buildConfigField("String", "ROKID_CLIENT_ID", buildConfigString("rokid.clientId"))
         buildConfigField("String", "REPORT_SYNC_URL", buildConfigString("inspection.syncUrl"))
-        buildConfigField("String", "REPORT_SYNC_TOKEN", buildConfigString("inspection.syncToken"))
+        // Server bearer credentials do not belong in an APK, including Debug.
+        val paired = listOf("rokid.appId", "rokid.appSecret").all { key ->
+            val value = localSecrets.getProperty(key, "").trim()
+            value.isNotBlank() && !value.startsWith("replace-with-") && !value.startsWith("企业提供")
+        }
+        resValue("string", "inspection_pairing", if (paired) "PAIRING_CONFIGURED" else "PAIRING_UNCONFIGURED")
     }
 
     compileOptions {
@@ -65,6 +89,14 @@ android {
         jvmTarget = "1.8"
     }
     buildFeatures { buildConfig = true }
+    // Opt into the locally generated CA only for a commissioning Debug APK.
+    // A clean checkout without bootstrap.py still builds against system CAs.
+    if (fieldConfig != null && gradle.startParameter.projectProperties["commissioningCa"] == "true") {
+        require(file("src/commissioning/res/raw/inspection_ca.crt").isFile) { "Commissioning CA missing" }
+        sourceSets.getByName("debug") {
+            res.srcDir("src/commissioning/res")
+        }
+    }
     packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     signingConfigs {
         if (signingConfigured) {
@@ -85,10 +117,13 @@ android {
 }
 
 dependencies {
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.work:work-testing:2.9.1")
     implementation(project(":protocol"))
     implementation("androidx.activity:activity-ktx:1.9.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("androidx.room:room-runtime:2.8.2")
     implementation("androidx.room:room-ktx:2.8.2")
@@ -97,6 +132,4 @@ dependencies {
     implementation("com.rokid.security:phone.sdk:2.2.2-E") { exclude(group = "org.slf4j") }
     implementation("com.google.code.gson:gson:2.10.1")
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.robolectric:robolectric:4.14.1")
-    testImplementation("androidx.work:work-testing:2.9.1")
 }

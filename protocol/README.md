@@ -1,0 +1,47 @@
+# 巡检协议 v1 验证
+
+从仓库根目录执行。所有示例均为合成数据。独立的心跳示例 `device-heartbeat.example.json` 只说明设备状态。其余文件串成一次任务 `task-building4-0001`，按下列次序进行。
+
+| 顺序 | 发送 | 接收方完成条件 | 应答 |
+|---|---|---|---|
+| 1 | `task-dispatch.example.json` | 验证任务快照并持久化 | `task-ack.example.json` |
+| 2 | `step-asset.example.json` | 第 1 步核对资产码和明确勾选 | `step-asset-ack.example.json` |
+| 3 | `photo-upload.example.json` 与 `photo-0001.png` | 手机核实归属、真实格式、尺寸、文件大小和 SHA-256，保存到当前步骤 | `photo-ack.example.json` |
+| 4 | `step-complete.example.json` | 第 2 步保存原始读数 958、异常说明、故障时间和照片引用 | `step-complete-ack.example.json` |
+| 5 | `step-review.example.json` | 第 3 步明确复核，同一事务提交完成记录、历史及本机归档 | `step-review-ack.example.json`、`task-complete.example.json` |
+
+示例中 `chiller-pressure` 的上限为闭边界。冷机源表的 `chiller-03` 是开边界，实测 958 不能选正常。示例 PNG 仅用作主机验证，不能计入现场证据。
+
+## 重试和兼容
+
+- `revision` 始终是从 1 开始的步骤序号。`commandId` 按 `ProtocolCommandIds` 生成，`messageId` 标记一次传输。新端为每次明确提交分配 `requestId`，在 `step.ack` 中原样回显。待确认重试必须复用已持久化的完整提交，包含原时间、照片、原始读数和 `requestId`。明确拒绝后再次编辑提交须换新标识。
+- 旧 v1 记录可解码缺少 `requestId` 的请求。新提交遇到缺号或错号 ACK 不推进。两端应配套升级。无模板来源的旧机柜保持正常或异常，按原规则必拍。旧快照可读出原班次，新带日程任务只接受白班、夜班。
+- 双端 `task.ack` 和 `photo.ack` 可带 `retryable`。失败不等于已接收。`task.complete` 即使提前到达仍要核对末步持久化结果。持续在线丢失终态可以用相同末步重查。相同编号改写内容无效。
+- 自主巡检在本机生成 `mode=local` 报告，双端为 `phone`。只有私有构建中的现场映射能将 `demo` 设为 false。历史报告保留执行人、可选值班工程师、各项来源、标准与原始值。工程师姓名仅作记录，不是审批凭据。旧版服务器模型禁止额外字段，`encodeForUpload` 投影回 v1 时省略本机模式、演示标记、新的分项统计、工程师和请求编号。本机报告保留这些元数据。演练只能使用隔离测试环境，禁止向生产服务发送演示数据。
+
+## 可复验命令
+
+```sh
+KIT="$(mktemp -d)"
+unzip -q Glass3_Review_Kit.zip -d "$KIT"
+node "$KIT/Glass3_Review_Kit/verify-web.mjs" > "$KIT/recheck.json"
+cmp "$KIT/Glass3_Review_Kit/Glass3_Building4_Cases.json" "$KIT/recheck.json"
+gzip -dc android/protocol/src/test/resources/Glass3_Building4_Cases.json.gz | cmp - "$KIT/recheck.json"
+python3 "$KIT/Glass3_Review_Kit/verify-examples.py"
+(cd android && ./gradlew :protocol:testDebugUnitTest :protocol:testReleaseUnitTest)
+```
+
+基准生成用 Node 24，Schema 检查用 Python 3 与 jsonschema 4。测试资源是附件原始 JSON 的无时间戳 gzip 副本。SHA-256 和目录哈希在 `Building4ParityTest` 独立核对。该测试读取 Android 库实际打包目录，遍历 1,184 条断言与 120 种派单组合。`ProtocolAcceptanceTest` 校验同一组协议示例，`PhonePersistenceTest.actualExampleSessionCommitsEvidenceAndReportBeforeTerminalAck` 另在 Robolectric 中执行手机存储和证据导出。
+
+## 私有现场映射
+
+```sh
+umask 077
+mkdir -p "$HOME/.inspection"
+python3 android/build-catalog.py --sample "$HOME/.inspection/site.json"
+python3 android/build-catalog.py --mapping "$HOME/.inspection/site.json"
+python3 android/catalog-smoke.py
+(cd android && ./gradlew -PsiteCatalog="$HOME/.inspection/site.json" :glass-app:assembleDebug)
+```
+
+样例默认 `demo=true`，保留原始 30 行 ID、设备名称和模板归属。按实物核对并填入每一行 `code`、`location`，在 `assignees` 填写实际人员编号和姓名。资产码支持 1–64 位英文字母、数字及 `_ . / : -`。程序检查编号唯一、模板错绑、资产名称和 ID 对应、字段缺失、演示内容误用。编号与现场实物对应关系需负责人独立核实。完成核实才可显式设置 `demo=false` 并重新执行校验。双端需使用同一份映射。台账和生成 APK 必须私有保管。未显式传入参数的构建始终恢复演示目录，已创建任务保留创建时的快照。

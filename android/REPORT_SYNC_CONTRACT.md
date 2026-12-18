@@ -1,97 +1,63 @@
 # 巡检报告同步接口约定
 
-手机端 WorkManager 将本地完成报告作为一个 JSON 请求发送到 `inspection.syncUrl`。当前 Android 工程不绑定具体后端框架；后端只要遵守下面的请求和响应语义，就能直接接入。
+> 2026-11-17 服务器模式扩展：当前客户端依次执行本文的报告 POST、每张照片的 PUT、最后 finalize。**报告 POST 的 2xx 只代表元数据已接收，整份报告须在 finalize 2xx 后才标为 succeeded。** 接口实现见 [server/app.py](../server/app.py)，本机验证见[回环测试](../server/tests/README.md)。早期仅上传 JSON 的候选 APK 不能完成新增照片归档。
 
-## 请求
+## 当前手机流程
 
-```http
-POST /api/inspection/reports
-Content-Type: application/json; charset=utf-8
-Idempotency-Key: <taskId>
-Authorization: Bearer <inspection.syncToken>
-```
+在显式加载的私有配置中设置 `inspection.syncUrl`，例如 `https://example.invalid/api/inspection/reports`。只支持 HTTPS，禁止重定向、URL 中的用户信息、查询串和片段。无地址只保留手机本地记录。用于测试的明文环回替身不会成为生产配置。
 
-`Authorization` 在没有 token 时省略。`inspection.syncUrl` 必须是 HTTPS URL。手机端不会跟随 HTTP 重定向；服务端应直接使用最终 HTTPS 地址。手机端 Manifest 同时关闭明文流量（`usesCleartextTraffic=false`），即使配置错误也不会允许应用通过 HTTP 上传。
+用“输入或清除本次会话凭证”输入当前设备的短期令牌。令牌只驻留手机进程内，8 小时、进程退出或主动清空后需重新输入。旧 `inspection.syncToken` 不再编入 APK。无有效会话时不发请求，任务与待发记录保留。工作线程不能把退出本次执行当作已发送成功。
 
-请求体就是 `InspectionReportCodec.encode(report)` 的结果，当前 `schemaVersion` 为 `1`。照片二进制不在请求体内，照片的 `photoId`、步骤归属、格式、尺寸、大小和 SHA-256 在 `steps[].photos[]` 中保留；照片文件位于手机应用私有目录，后续若后端需要图片上传，应增加独立的受控文件接口。
+| 调用顺序 | 动作 | 允许记录的状态 |
+| --- | --- | --- |
+| 一 | POST /api/inspection/reports | 2xx 代表元数据接收 |
+| 二 | PUT /api/inspection/reports/{taskId}/photos/{photoId} | 逐张发送与原始元数据相符的图片，按实际 MIME 指定 Content-Type。没有照片时跳过 |
+| 三 | POST /api/inspection/reports/{taskId}/finalize | 2xx 后持久化整单同步成功 |
 
-最小请求示例：
+请求使用 `Authorization: Bearer <本次会话令牌>`。元数据为 UTF-8 JSON，`Idempotency-Key` 固定为原任务 ID。服务端应按租户与幂等键保存唯一结果，支持同内容重复请求。应用逐一校验照片大小、SHA-256 和引用关系。POST、PUT 及 finalize 根据 HTTP 状态判定结果，不把响应正文写入日志。领取服务器任务单独限制响应不超过 2 MiB。
+
+## v1 元数据和本地报告
+
+手机通过 `InspectionReportCodec.encodeForUpload` 生成兼容现有严格 v1 模型的副本。照片二进制不在 JSON 内。原始报告保留 `mode`、`demo`、各类状态统计、选填工程师和步骤请求标识。向现有服务器发送时省略这些扩展字段，避免旧服务器拒绝未知属性。`flaggedStepCount` 包括异常、关机、待机与不涉及，和单纯的异常数量有区别。
+
+以下合成示例用于检查服务器数据模型。服务端实际接收还需匹配已派发的任务、模板和身份。
 
 ```json
 {
   "schemaVersion": 1,
-  "taskId": "task-building4-1730800000000",
-  "generatedAt": "2026-11-05T10:30:00+08:00",
+  "taskId": "example-chiller-01",
+  "generatedAt": "2026-12-18T03:15:00+08:00",
   "status": "completed",
-  "completedStepCount": 2,
-  "totalStepCount": 2,
+  "completedStepCount": 3,
+  "totalStepCount": 3,
   "flaggedStepCount": 1,
-  "template": {
-    "id": "chiller",
-    "name": "冷水机组巡检",
-    "version": 1
-  },
-  "asset": {
-    "id": "chiller-1",
-    "code": "B4-CHILLER-1",
-    "name": "1#冷机",
-    "location": "4号楼地下机房"
-  },
-  "assignee": { "id": "u1", "name": "张工" },
-  "schedule": {
-    "date": "2026-11-05",
-    "timeSlot": "10:00",
-    "shift": "常规班"
-  },
+  "template": {"id":"demo-template","name":"演示冷机","version":1},
+  "asset": {"id":"demo-device","code":"SAMPLE-01","name":"演示冷机一","location":"演示区域"},
+  "assignee": {"id":"demo-1","name":"演示巡检员"},
+  "schedule": {"date":"2026-12-18","timeSlot":"03:00","shift":"夜班"},
   "steps": [
     {
-      "step": {
-        "id": "pressure",
-        "type": "reading",
-        "title": "冷凝压力",
-        "instruction": "读取仪表并记录",
-        "requirements": { "resultRequired": true },
-        "fields": []
-      },
-      "completion": {
-        "expectedStepId": "pressure",
-        "revision": 1,
-        "result": "abnormal",
-        "readings": { "value-1": "950" },
-        "note": "接近上限，待复核",
-        "photoIds": ["photo-0001"]
-      },
-      "photos": [
-        {
-          "photoId": "photo-0001",
-          "stepId": "pressure",
-          "fileName": "photo-0001.jpg",
-          "mimeType": "image/jpeg",
-          "width": 1280,
-          "height": 720,
-          "sha256": "<sha256>",
-          "sizeBytes": 245678
-        }
-      ]
+      "step":{"id":"asset-confirm","type":"asset_check","title":"确认","instruction":"核验实物","requirements":{}},
+      "completion":{"expectedStepId":"asset-confirm","revision":1,"confirmed":true,"assetCode":"SAMPLE-01"},
+      "photos":[]
+    },
+    {
+      "step":{"id":"pressure","type":"photo_check","title":"冷凝压力","instruction":"读取仪表","requirements":{"resultRequired":true,"abnormalNoteRequired":true},"fields":[{"id":"p","kind":"number","label":"冷凝压力","unit":"kPa","max":958,"maxExclusive":true}]},
+      "completion":{"expectedStepId":"pressure","revision":2,"confirmed":true,"result":"abnormal","readings":{"p":"958"},"note":"已复核，等于上限","faultTime":"03:12","photoIds":[]},
+      "photos":[]
+    },
+    {
+      "step":{"id":"review","type":"review_submit","title":"复核","instruction":"核对记录","requirements":{}},
+      "completion":{"expectedStepId":"review","revision":3,"confirmed":true},
+      "photos":[]
     }
   ]
 }
 ```
 
-## 响应和幂等
+## 重试与验收
 
-- `200`、`201` 或其他 `2xx`：报告已按 `Idempotency-Key` 接收，手机端将记录标记为 `succeeded`。
-- `408`、`429`、`5xx`：临时失败，手机端记录错误并按退避策略重试。服务端应保证同一个幂等键的重复请求不会生成第二份报告。
-- 其他 `4xx`、`3xx`：永久拒绝，手机端标记为 `rejected`，等待配置或数据修正后重新入队。
-
-服务端建议保存以下唯一约束：`tenant_id + idempotency_key`。重复请求可以返回原始成功状态（例如 `200`），无需重新创建记录。响应体可为空；手机端只依据 HTTP 状态码更新队列。
-
-## 联调验收
-
-至少验证：
-
-1. 同一个 `taskId` 连续提交两次只产生一份服务端记录。
-2. 断网、超时、`429` 和 `500` 会保留报告并在下一次网络窗口重试。
-3. `401/403`、字段校验失败和 `413` 进入 `rejected`，不会无限重试。
-4. 服务端不把请求重定向到 HTTP 或其他未经配置的地址。
-5. 服务端记录 `taskId`、模板版本、设备码、执行人、生成时间和原始 JSON，便于审计和问题复现。
+- 临时网络失败、408、429 或 5xx 按退避策略重试。中断后恢复过期发送状态，包括旧记录的发送时间缺失或小于等于零。
+- 3xx 和其他 4xx 作为永久拒绝，不自动重发。查明并处理原因后，操作者可确认重新发送。成功项不得重置。
+- 在已授权的环回测试替身分别验证重复元数据、照片上传中断、丢失最终响应、超大响应、证书不信任、跨域重定向、凭证过期和存储写入失败。
+- 验收检查报告、照片和最终确认均唯一且任务归属一致。主机替身结果、手机确认和生产服务器接收需分开记录。

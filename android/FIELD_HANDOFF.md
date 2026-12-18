@@ -1,59 +1,67 @@
-# Rokid Glass3 企业版现场交接清单
+# Glass 3 现场交接
 
-这份清单用于把巡检应用装到真实手机和 Rokid Glass3 企业版，并完成第一轮现场验收。候选包、源码和真实设备必须使用同一套 APK 校验清单。
+适用于 0.2.0（版本代码 2）。本清单不代表真机已验收。默认 Debug 使用本地调试证书，仅供受控演练。无正式签名禁止正式发布。使用配套 APK 与脚本，保留先前安装和本机保存的数据。
 
-## 现场需要提供
+## 安装前
 
-- Rokid Glass3 企业版，记录眼镜固件版本。
-- 一部 Android 手机，记录手机型号和 Android 版本。
-- Glass3 数据调试线；普通充电线不能保证电脑识别眼镜。
-- Rokid 企业 `appId` 和 `appSecret`。
-- 企业登记的 Rokid 客户端编号（没有特殊登记时使用 `InspectionGlass`）。
-- 企业登记的手机包名、眼镜包名和正式签名要求。
-- 企业 Release 签名文件、别名和密码（只在现场电脑配置，不回传到项目）。
-- 正式巡检报告 HTTPS 地址，以及接口需要的 token（如果本阶段已提供）。
+1. 按 [Rokid FAQ](https://x-docs.rokid.com/docs/faq/常见问题.html) 查看系统类型与版本。版本含 e 只是工作或企业系统的线索。消费系统使用不同 SDK，须先确认厂商允许安装原生应用、接收镜腿事件及调用相机。不可据编译结果推断设备授权。
+2. 眼镜和手机使用 [2.2.2-E](https://x-docs.rokid.com/docs/terminal-sdk/resources/版本变更日志.html)。建议 OTA 1.25.e005-20261016-150203 或更高。无需刷机或 root，脚本不会改系统安全设置。单机无需 Android 手机或手机 AK/SK，拍摄另需厂商服务与权限。
+3. 准备已授权的 Glass 3 数据调试线、Mac、Python 3.8 或更高版本、JDK 17、Android SDK Platform Tools 和 Build Tools 34。仅本地使用已有授权的 USB 连接。收到私有包后先核对可信渠道给出的 APK SHA-256、证书 SHA-256 和脚本来源。
+4. 在候选根目录运行以下命令。前两条环境路径适用于 Android Studio 默认 SDK 和已注册的 JDK 17，按实际路径调整。仅在 Mac 上查看序列号，不复制到现场记录。
 
-## 开发人员：在源码工程生成适用的安装包
+```bash
+export JAVA_HOME="$(/usr/libexec/java_home -v 17)"
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/build-tools/34.0.0:$PATH"
+shasum -a 256 -c SHA256SUMS
+adb devices
+GLASS=替换为眼镜序列号
+./install-mac.sh --glass "$GLASS"
+```
 
-以下命令在 `inspection-demo/android/` 执行，要求有源码、JDK 17 和 Android SDK。
+`install-mac.sh` 自动选择本包的构建类型。无参数时只检查眼镜 APK，指定设备时仅预检。也可传 `--cert-sha256 "$CERT"` 与独立记录比对。若解压软件丢失 Unix 可执行位，在可信包根目录先执行 `chmod u+x install-mac.sh docs/*.sh`。
 
-1. 保留现有 `local.properties` 的 SDK 路径，参考 `local.properties.example` 填写企业授权、双方包名、客户端编号及可用的报告地址。正式发布还需填写企业签名配置；不要把真实凭证复制进交付包。
-2. 运行 `./device-preflight.sh`，再运行 `./gradlew test :phone-app:lint :glass-app:lint assembleDebug :phone-app:assembleRelease :glass-app:assembleRelease`。
-3. 使用 `./sync-candidate.sh` 更新联调候选包；需要正式签名交付包时使用 `./package-release.sh`，由脚本检查签名并打包。
-4. 交接时说明本次包是否已包含有效企业授权、是否配置报告上传、使用哪组包名和客户端编号，并提供 APK 校验清单；不在交接记录中填写密钥值。
+预检核对包名、入口、版本、Debug 属性、目录和 APK 摘要、证书、Android API 和 ABI。眼镜应具有 Rokid 或 RG-glasses 标识和 480×640 画布，手机检查电话硬件特征。眼镜最低 API 29，手机最低 API 24。预检还要求可用空间至少为 APK 大小的两倍加 64 MiB，作为安装解压和后续写入余量。无法识别角色或读取已安装包证书时停止，先人工确认线缆、系统能力、设备和授权。预检不证明 SDK 服务和授权已可用。
 
-**授权、客户端编号、报告地址和访问令牌是在生成安装包时写入的。修改 `local.properties` 后必须重新构建、打包并安装；仅修改交付目录中的文件不能改变现有 APK。包名和签名变更也需要重新构建。**
+## 首装、升级与启动
 
-预检显示“配置已填写”只能说明电脑上的文件存在对应内容，不能证明旧 APK 已包含该配置，也不能证明 Rokid 已接受授权。后者必须在真机初始化时确认。
+安装前先导出并核验已有报告，未完成任务先保存草稿。首次安装和同签名升级都显式执行以下命令。优先从眼镜应用列表启动。若系统允许，也可使用第二条启动默认包名的眼镜端。
 
-## 现场人员：安装已经准备好的交付包
+```bash
+./install-mac.sh --glass "$GLASS" --install
+adb -s "$GLASS" shell am start -n com.inspection.demo.glass/.MainActivity
+```
 
-候选包或正式交付包只有 `apk/`、`docs/` 等交付内容，没有源码和 `gradlew`，不在其中执行构建命令。若拿到的是尚未写入企业授权的旧包，请先由开发人员按上一节重新生成。
+脚本只执行 `adb install -r`，安装后重新核对实际 APK。自定义包名启动组件使用 `实际包名/com.inspection.demo.glass.MainActivity`。旧包签名不同或版本更高时保留原包，不能直接从 Debug 覆盖到不同证书的 Release。若出现回归，暂停继续写入，保留原数据和已核验导出件，使用原证书、兼容数据库并提高版本号的修复包回退功能。禁止卸载、强制降级、清除数据或删除数据库。导出包用于查阅与留证，不能直接恢复活动草稿。
 
-1. 在交付包根目录执行 `shasum -a 256 -c SHA256SUMS`（Linux 可用 `sha256sum -c SHA256SUMS`），确认文件未损坏。
-2. 准备 Android SDK 工具。在交付包根目录的 `local.properties` 中配置现场电脑的 `sdk.dir`，或通过 `--adb /实际路径/adb` 指定工具；工具路径配置不修改 APK。无需为了安装而把企业密钥或签名密码复制到现场交付目录。
-3. 用 `adb devices -l` 记录手机和 Glass3 的真实序列号；若 adb 不在 PATH，使用 SDK 下 `platform-tools/adb` 的完整路径。
-4. 首轮联调执行 `docs/field-commission.sh --variant debug --phone PHONE_SERIAL --glass GLASS_SERIAL`。正式签名包使用 `--variant release`，会增加签名校验。两者都会检查设备、安装并保存诊断资料，不主动清除应用数据。
-5. 如需单独排查，运行 `docs/device-preflight.sh`、`docs/field-install.sh` 或 `docs/field-diagnostics.sh`。交付模式下关于电脑本地企业配置的提醒，不代表 APK 内实际配置；以构建交接记录和真机初始化结果核实。
-6. 安装成功后逐项执行下面的现场验收。安装脚本结束不代表蓝牙、拍照和巡检功能已通过验收。
+## 选择单个任务导出
 
-## 现场必须完成
+从眼镜“历史报告”选择一单并明确导出。只取回眼镜显示的完整文件名。下例的 12 位小写十六进制值应逐字替换。系统用户可访问位置的临时副本可能包含敏感照片和人员，请在可信设备与受保护目录操作。现场政策不允许产生明文副本时不要导出。
 
-- 手机和眼镜初始化、蓝牙连接和 P2P 连接。
-- 下发一个四号楼任务，眼镜确认设备后开始巡检。
-- 填写读数、选择正常/异常/停机/待机/不涉及，并验证缺项会被拦截。
-- 拍照并确认照片在手机端校验保存。
-- 暂停、退出、重启后恢复当前步骤和草稿。
-- 断开连接后恢复，确认未完成步骤、照片和草稿继续处理且不会重复生成记录。
-- 验证实体单击、双击和镜腿左右滑动；滑动不能跳过校验。
-- 完成任务后导出本地报告；如果已提供正式 HTTPS 地址，再验证上传、失败重试和幂等。
+```bash
+EXPORT="$PWD/docs/glass-export.py"
+FILE=Glass3-0123456789ab.zip
+# 在 Mac 的受保护本地目录创建一份新的取回目录
+umask 077
+DEST="$(mktemp -d "$HOME/Glass3-XXXXXXXX")" && cd "$DEST" &&
+  python3 "$EXPORT" pull --glass "$GLASS" --name "$FILE" --clean &&
+  python3 "$EXPORT" verify "$FILE"
+pwd
+```
 
-## 交接时要保存
+`--clean` 在核验后仅清理这一份眼镜导出副本，省略则保留。脚本使用硬链接防止覆盖，请使用本地 APFS 目录，避免 exFAT、云盘或只读介质。取回时会展开到同名子目录，在 macOS 调用 sips 读取图片尺寸。独立的 verify 只核对结构、引用和摘要。请按 pwd 所示路径打开照片，另核对任务、步骤、照片和原始读数。后续安装或诊断命令仍在原候选根目录执行。缺图、损坏、权限受限或空间不足时保留私有记录，解决原因后再导出并核验。安装及导出均无需 `run-as`。
 
-- Glass3 固件版本、手机型号和 Android 版本。
-- 使用的 APK 文件名、SHA-256、包名、签名证书指纹和 SDK 版本。
-- 任务 ID、步骤 ID、照片 ID，以及失败发生的时间和现场提示。
-- `artifacts/field-diagnostics-时间戳/` 下的诊断报告。
-- [SMOKE_TEST.md](SMOKE_TEST.md) 每一项的通过、失败或未执行结果。
+## 双设备与诊断
 
-当前候选包仍不是正式发布包：没有企业签名、真实设备和企业凭证时，只能完成本机检查和离线演练。
+同时指定实际 Android 手机序列号进入双端模式。需要包含两个已验签 APK 的私有交付包，且手机包构建时使用了厂商凭据。凭据存在标志仅表示构建配置，需在应用内继续核实授权。两台设备先全部通过预检，再按设备安装。某一台安装失败时记录结果，已完成的设备不会被自动卸载。
+
+```bash
+PHONE=替换为手机序列号
+./install-mac.sh --glass "$GLASS" --phone "$PHONE"
+./install-mac.sh --glass "$GLASS" --phone "$PHONE" --install
+docs/field-diagnostics.sh --variant debug --glass "$GLASS" --phone "$PHONE"
+```
+
+诊断时按实际包显式选择 `debug` 或 `release`。单机省略 `--phone`。诊断只对安装摘要相符的应用采集，记录版本、API、APK 和证书摘要。若能定位唯一目标进程，仅统计最近最多 100 条该进程日志的级别，不存原文、序列号、网络配置、照片或台账。无法采集时该项为空。输出私有目录路径以脚本末行为准。需要同时安装与留档可用 `docs/field-commission.sh --variant debug --glass "$GLASS" --phone "$PHONE" --install`，省略 `--install` 仍只预检。
+
+按 [现场验证](SMOKE_TEST.md) 逐项记录，使用已授权的测试物和演示台账，避免把演练结果写入正式业务。

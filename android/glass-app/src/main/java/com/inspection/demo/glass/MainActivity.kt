@@ -1,910 +1,124 @@
 package com.inspection.demo.glass
 
 import android.Manifest
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
 import android.view.KeyEvent
-import android.view.View
 import android.view.WindowManager
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.Spinner
-import android.widget.ScrollView
-import android.widget.TextView
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import com.inspection.demo.protocol.InspectionStep
-import com.inspection.demo.protocol.ProtocolCodec
-import com.inspection.demo.protocol.ProtocolEnvelope
-import com.inspection.demo.protocol.PhotoAckPayload
-import com.inspection.demo.protocol.ReadingField
-import com.inspection.demo.protocol.StepAckPayload
-import com.inspection.demo.protocol.StepCompletePayload
-import com.inspection.demo.protocol.StepDraftPayload
-import com.inspection.demo.protocol.StepValidator
-import com.inspection.demo.protocol.TaskGuard
-import com.inspection.demo.protocol.TaskDispatchPayload
-import com.inspection.demo.protocol.TaskCompletePayload
+import com.inspection.demo.protocol.*
+import com.rokid.security.glass3.open.sdk.GlassSdk
+import java.time.LocalDate
+import java.util.concurrent.Executors
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
     companion object {
-        private const val ACTION_BUTTON_CLICK = "com.rokid.glass3.action.button.CLICK"
-        private const val ACTION_BUTTON_DOUBLE_CLICK = "com.rokid.glass3.action.button.DOUBLE_CLICK"
-        private const val BG = 0xFF101820.toInt()
-        private const val FG = 0xFFFFFFFF.toInt()
-        private const val MUTED = 0xFFB8C7D1.toInt()
+        private const val CLICK = "com.rokid.glass3.action.button.CLICK"
+        private const val DOUBLE = "com.rokid.glass3.action.button.DOUBLE_CLICK"
+        private const val BUTTON_DOWN = "com.android.action.ACTION_SPRITE_BUTTON_DOWN"
+        private const val BUTTON_UP = "com.android.action.ACTION_SPRITE_BUTTON_UP"
+        private const val BUTTON_LONG = "com.android.action.ACTION_SPRITE_BUTTON_LONG_PRESS"
+        private const val PHONE_PERMISSION = 42
+        // Activity recreation and old callbacks cannot race a new reader on another executor.
+        internal val disk = Executors.newSingleThreadExecutor()
     }
 
-    private lateinit var title: TextView
-    private lateinit var detail: TextView
-    private lateinit var form: LinearLayout
-    private lateinit var noteInput: EditText
-    private lateinit var assetCodeInput: EditText
-    private lateinit var confirmationCheck: CheckBox
-    private lateinit var faultTimeInput: EditText
-    private lateinit var startButton: Button
-    private lateinit var pauseButton: Button
-    private lateinit var photoButton: Button
-    private lateinit var completeButton: Button
-    private lateinit var transport: RokidGlassTransport
-    private lateinit var taskStore: GlassTaskStore
-    private lateinit var photoCapture: GlassPhotoCapture
-    private val readingInputs = linkedMapOf<String, View>()
-    private val photoIdsByStep = mutableMapOf<String, MutableList<String>>()
-    private val draftsByStep = mutableMapOf<String, GlassTaskStore.DraftState>()
-    private val pendingPhotoSteps = mutableMapOf<String, String>()
-    private var selectedResult: String? = null
-    private var currentTask: ProtocolEnvelope? = null
-    private var currentStepIndex = 0
-    private var taskStarted = false
-    private var taskPaused = false
-    private var taskCompleted = false
-    private var awaitingStepAck = false
-    private var awaitingCompletion: StepCompletePayload? = null
-    private val ackTimeoutHandler = Handler(Looper.getMainLooper())
-    private val cameraPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            captureCurrentPhoto()
-        } else {
-            detail.text = "未获得相机权限，无法拍照；可在系统设置中授权后重试"
-        }
-    }
-    private val ackTimeout = Runnable {
-        if (awaitingStepAck) {
-            awaitingStepAck = false
-            completeButton.isEnabled = true
-            photoButton.isEnabled = true
-            detail.text = "暂未收到手机确认，可再次点击完成本步骤重试；提交资料已保留"
-        }
-    }
-
-    private val buttonReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            when (intent?.action) {
-                ACTION_BUTTON_CLICK -> {
-                    completeCurrentStep()
-                    // Glass3's system service sends an ordered broadcast. Once
-                    // the inspection app handles it, stop the default system
-                    // action from firing as well (for example, leaving the
-                    // activity or changing the system selection).
-                    runCatching { abortBroadcast() }
+    internal lateinit var screen: TempleScreen
+    internal var job: Job? = null
+        private set
+    internal var camera: Camera? = null
+    private lateinit var catalog: Building4Catalog
+    private lateinit var store: GlassTaskStore
+    private val main = Handler(Looper.getMainLooper())
+    private val history = mutableListOf<Job>()
+    private var damaged = emptySet<String>()
+    private var receiving = false
+    private var visible = false
+    private var closed = false
+    private val events = ArrayDeque<() -> Unit>()
+    private val keys = TempleKeys({ if (screen.busy) null else screen.generation }) { screen.handle(it) }
+    private var permission: Pair<Int, Capture>? = null
+    private var permissionCode = 100
+    private var cameraRequest: Capture? = null
+    private var lens: GlassPhotoCapture? = null
+    private var link: RokidGlassTransport? = null
+    private val relay = PhotoRelay { screen.status(it) }
+    private var retryCount = 0
+    private var restoring = true
+    private var unreadable = 0
+    private val timeout = Runnable { job?.let { retryPending(it, true) } }
+    private val receiver = object : BroadcastReceiver() {
+        private var longPress = false
+        private var longReleasedAt = -1_000L
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!visible || !hasWindowFocus()) return
+            when (intent.action) {
+                BUTTON_DOWN -> {
+                    longPress = false
+                    longReleasedAt = -1_000L
+                    return
                 }
-                ACTION_BUTTON_DOUBLE_CLICK -> {
-                    finish()
-                    runCatching { abortBroadcast() }
+                BUTTON_LONG -> { longPress = true; return }
+                BUTTON_UP -> {
+                    if (longPress) longReleasedAt = android.os.SystemClock.uptimeMillis()
+                    longPress = false
+                    return
                 }
+                CLICK -> {
+                    if (longPress || android.os.SystemClock.uptimeMillis() - longReleasedAt < 280L) return
+                    keys.activate(0, "button")
+                }
+                DOUBLE -> keys.activate(2, "button")
+                else -> return
             }
+            if (isOrderedBroadcast) abortBroadcast()
         }
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        (::screen.isInitialized && keys.key(event)) || super.dispatchKeyEvent(event)
+
+    @Deprecated("Also handle system back invoked without a KeyEvent")
+    override fun onBackPressed() { if (!screen.busy) screen.back() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = TextView(this).apply {
-            textSize = 24f
-            setTextColor(FG)
-        }
-        detail = TextView(this).apply {
-            textSize = 18f
-            setTextColor(FG)
-            setPadding(0, 20, 0, 20)
-        }
-        form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        noteInput = EditText(this).apply {
-            textSize = 17f
-            setTextColor(FG)
-            setHintTextColor(MUTED)
-            hint = "状态说明（选择非正常状态后必填）"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 2
-            visibility = View.GONE
-        }
-        faultTimeInput = EditText(this).apply {
-            textSize = 17f
-            setTextColor(FG)
-            setHintTextColor(MUTED)
-            hint = "故障发现时间（HH:mm，可选）"
-            inputType = InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_TIME
-            visibility = View.GONE
-        }
-        completeButton = Button(this).apply {
-            text = "确认并完成当前步骤"
-            isEnabled = false
-            setOnClickListener { completeCurrentStep() }
-        }
-        photoButton = Button(this).apply {
-            text = "拍照并回传手机"
-            isEnabled = false
-            setOnClickListener { capturePhoto() }
-        }
-        startButton = Button(this).apply {
-            text = "开始巡检"
-            visibility = View.GONE
-            setOnClickListener { startTask() }
-        }
-        pauseButton = Button(this).apply {
-            text = "保存草稿并暂停"
-            visibility = View.GONE
-            setOnClickListener { pauseTask() }
-        }
-        assetCodeInput = EditText(this).apply {
-            textSize = 17f
-            setTextColor(FG)
-            setHintTextColor(MUTED)
-            hint = "请输入或扫描资产码"
-            visibility = View.GONE
-        }
-        confirmationCheck = CheckBox(this).apply {
-            text = "我已核对设备名称和位置"
-            setTextColor(FG)
-            visibility = View.GONE
-        }
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(36, 28, 36, 28)
-            setBackgroundColor(BG)
-            addView(title)
-            addView(detail)
-            addView(startButton)
-            addView(pauseButton)
-            addView(form)
-            addView(assetCodeInput)
-            addView(confirmationCheck)
-            addView(noteInput)
-            addView(faultTimeInput)
-            addView(photoButton)
-            addView(completeButton)
-        }
-        setContentView(ScrollView(this).apply { addView(content) })
-
-        transport = RokidGlassTransport(this).also {
-            it.onStatus = { message -> runOnUiThread { detail.text = message } }
-            it.onDispatch = { envelope -> runOnUiThread { receiveTask(envelope) } }
-            // RokidGlassTransport dispatches protocol callbacks on the main
-            // looper. Returning the durable-apply result lets it remember an
-            // ACK only after this Activity has safely committed its snapshot.
-            it.onStepAck = { taskId, ack -> handleStepAck(taskId, ack) }
-            it.onPhotoAck = { taskId, ack -> handlePhotoAck(taskId, ack) }
-            it.onTaskComplete = { taskId, payload -> handleTaskComplete(taskId, payload) }
-        }
-        taskStore = GlassTaskStore(this)
-        photoCapture = GlassPhotoCapture(this).also {
-            it.onStatus = { message -> runOnUiThread { detail.text = message } }
-            it.onPhotoSent = { photoId, stepId ->
-                runOnUiThread {
-                    pendingPhotoSteps[photoId] = stepId
-                    detail.text = "照片已发送，等待手机校验…"
-                }
-            }
-        }
-        transport.onReady = {
-            // Rebuild the photo-to-step map before retrying the binary. The
-            // map is intentionally in memory during normal capture, but the
-            // outbox is the source of truth after a process restart.
-            val taskId = currentTask?.taskId?.takeIf { it.isNotBlank() }
-            if (taskId != null) {
-                pendingPhotoSteps.clear()
-                photoCapture.pendingPhotos(taskId).forEach { pending ->
-                    pendingPhotoSteps[pending.photoId] = pending.stepId
-                }
-                photoCapture.retryPending(taskId)
-            }
-            // Control messages are idempotent. Re-announce the durable task
-            // state after an SDK/process restart so the phone can rebuild its
-            // UI even when the original ACK was lost during a disconnect.
-            retryDurableControlState()
-            retryDurableDraft()
-            // A reconnect can happen before the normal 8-second ACK timeout.
-            // Force one idempotent resend so the inspector does not have to
-            // press "complete" again just because the control channel dipped.
-            retryPendingCompletion(force = true)
-        }
-        title.text = "等待巡检任务"
-        detail.text = "请在手机端连接 Glass3 后下发任务"
-        taskStore.load()?.let { saved ->
-            currentTask = saved.envelope
-            currentStepIndex = saved.stepIndex
-            taskStarted = saved.started
-            taskPaused = saved.paused
-            taskCompleted = saved.completed
-            awaitingCompletion = saved.pendingCompletion
-            awaitingStepAck = false
-            photoIdsByStep.putAll(saved.photoIdsByStep.mapValues { it.value.toMutableList() })
-            draftsByStep.putAll(saved.draftsByStep.orEmpty())
-            renderTask(saved.envelope)
-        }
-        transport.initialize()
+        permissionCode = savedInstanceState?.getInt("nextPermission", 100) ?: 100
+        androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+            .hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        screen = TempleScreen(this)
+        setContentView(screen)
+        store = GlassTaskStore(this)
+        restore()
     }
 
-    private fun retryDurableControlState() {
-        val task = currentTask ?: return
-        val taskId = task.taskId?.takeIf { it.isNotBlank() } ?: return
-        transport.sendTaskAck(taskId)
-        if (taskStarted) {
-            if (taskPaused) transport.sendTaskPause(taskId) else transport.sendTaskStart(taskId)
-        }
-    }
-
-    /** Re-send the current locally saved draft after a link/process recovery. */
-    private fun retryDurableDraft() {
-        val task = currentTask ?: return
-        if (!taskStarted || taskCompleted) return
-        val taskId = task.taskId?.takeIf { it.isNotBlank() } ?: return
-        val payload = runCatching {
-            ProtocolCodec.payload(task, TaskDispatchPayload::class.java) as TaskDispatchPayload
-        }.getOrNull() ?: return
-        val step = payload.steps.getOrNull(currentStepIndex) ?: return
-        val draft = draftsByStep[step.id] ?: return
-        transport.sendStepDraft(
-            taskId,
-            StepDraftPayload(
-                expectedStepId = step.id,
-                revision = currentStepIndex + 1,
-                result = draft.result,
-                readings = draft.readings,
-                note = draft.note,
-                photoIds = photoIdsByStep[step.id].orEmpty(),
-                assetCode = draft.assetCode,
-                confirmed = draft.confirmed,
-                faultTime = draft.faultTime,
-            ),
-        )
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("nextPermission", permissionCode)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onStart() {
         super.onStart()
-        val filter = IntentFilter().apply {
-            addAction(ACTION_BUTTON_CLICK)
-            addAction(ACTION_BUTTON_DOUBLE_CLICK)
+        visible = true
+        ContextCompat.registerReceiver(this, receiver, IntentFilter(CLICK).apply {
+            addAction(DOUBLE)
+            addAction(BUTTON_DOWN)
+            addAction(BUTTON_UP)
+            addAction(BUTTON_LONG)
             priority = 100
-        }
-        // Glass3 emits these actions from the system/Rokid service. Use the
-        // AndroidX compatibility API on every platform level so Android 14's
-        // explicit receiver-export rule is satisfied while older Glass3
-        // firmware keeps receiving the same broadcasts.
-        ContextCompat.registerReceiver(this, buttonReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
-    }
-
-    override fun onStop() {
-        unregisterReceiver(buttonReceiver)
-        if (::taskStore.isInitialized && currentTask != null && !isChangingConfigurations) {
-            persistCurrentDraft()
-        }
-        super.onStop()
-    }
-
-    private fun receiveTask(envelope: ProtocolEnvelope) {
-        val identityErrors = TaskGuard.validateDispatchEnvelope(envelope)
-        if (identityErrors.isNotEmpty()) {
-            val reason = identityErrors.joinToString("；")
-            detail.text = "新任务未接受：$reason"
-            transport.sendTaskAck(envelope.taskId.orEmpty(), accepted = false, reason = reason)
-            return
-        }
-        if (envelope.taskId.isNullOrBlank()) {
-            val reason = "任务编号不能为空"
-            detail.text = "新任务未接受：$reason"
-            transport.sendTaskAck("", accepted = false, reason = reason)
-            return
-        }
-        val incomingPayload = runCatching {
-            ProtocolCodec.payload(envelope, TaskDispatchPayload::class.java) as TaskDispatchPayload
-        }.getOrNull()
-        if (incomingPayload == null) {
-            val reason = "任务消息格式无法解析"
-            detail.text = "新任务未接受：$reason"
-            transport.sendTaskAck(envelope.taskId.orEmpty(), accepted = false, reason = reason)
-            return
-        }
-        val dispatchErrors = TaskGuard.validateDispatch(incomingPayload)
-        if (dispatchErrors.isNotEmpty()) {
-            val reason = dispatchErrors.joinToString("；")
-            detail.text = "新任务未接受：$reason"
-            transport.sendTaskAck(envelope.taskId.orEmpty(), accepted = false, reason = reason)
-            return
-        }
-        if (currentTask?.taskId == envelope.taskId && envelope.taskId != null) {
-            val existingPayload = runCatching {
-                ProtocolCodec.payload(currentTask!!, TaskDispatchPayload::class.java) as TaskDispatchPayload
-            }.getOrNull()
-            if (existingPayload == incomingPayload) {
-                detail.text = "任务已存在，重复下发已确认"
-                transport.sendTaskAck(envelope.taskId.orEmpty())
-            } else {
-                val reason = "同一任务编号对应的任务内容不一致"
-                detail.text = "新任务未接受：$reason"
-                transport.sendTaskAck(envelope.taskId.orEmpty(), accepted = false, reason = reason)
-            }
-            return
-        }
-        val existingTask = currentTask
-        if (existingTask != null && envelope.taskId != null) {
-            val existingPayload = runCatching {
-                ProtocolCodec.payload(existingTask, TaskDispatchPayload::class.java) as TaskDispatchPayload
-            }.getOrNull()
-            val existingCompleted = if (existingPayload != null && currentStepIndex >= existingPayload.steps.size) {
-                existingPayload.steps.map { it.id }.toSet()
-            } else {
-                emptySet()
-            }
-            TaskGuard.activeDispatchRejection(
-                existingTaskId = existingTask.taskId,
-                existingStepIds = existingPayload?.steps?.map { it.id },
-                completedStepIds = existingCompleted,
-                incomingTaskId = envelope.taskId.orEmpty(),
-            )?.let { reason ->
-                detail.text = "新任务未接受：$reason"
-                transport.sendTaskAck(envelope.taskId.orEmpty(), accepted = false, reason = reason)
-                return
-            }
-        }
-        // Rejected/duplicate dispatches must leave the current step's ACK
-        // timeout intact. Persist a replacement before changing any UI state.
-        if (!taskStore.save(envelope, 0, emptyMap(), null, emptyMap(), started = false, completed = false)) {
-            detail.text = "任务本地保存失败，未向手机确认；请重试"
-            return
-        }
-        ackTimeoutHandler.removeCallbacks(ackTimeout)
-        currentTask = envelope
-        currentStepIndex = 0
-        taskStarted = false
-        taskPaused = false
-        taskCompleted = false
-        awaitingStepAck = false
-        awaitingCompletion = null
-        selectedResult = null
-        readingInputs.clear()
-        photoIdsByStep.clear()
-        draftsByStep.clear()
-        pendingPhotoSteps.clear()
-        renderTask(envelope)
-        transport.sendTaskAck(envelope.taskId.orEmpty())
-    }
-
-    private fun startTask() {
-        if (taskPaused) {
-            resumeTask()
-            return
-        }
-        if (taskStarted) {
-            renderTask(currentTask ?: return)
-            return
-        }
-        val task = currentTask ?: return
-        taskStarted = true
-        taskPaused = false
-        if (!taskStore.save(task, currentStepIndex, photoIdsByStep, awaitingCompletion, draftsByStep, started = true, paused = false, completed = taskCompleted)) {
-            taskStarted = false
-            detail.text = "开始状态保存失败，请重试"
-            return
-        }
-        transport.sendTaskStart(task.taskId.orEmpty())
-        renderTask(task)
-    }
-
-    private fun pauseTask() {
-        if (!taskStarted || taskPaused) return
-        val task = currentTask ?: return
-        persistCurrentDraft()
-        taskPaused = true
-        if (!taskStore.save(task, currentStepIndex, photoIdsByStep, awaitingCompletion, draftsByStep, started = true, paused = true, completed = taskCompleted)) {
-            taskPaused = false
-            detail.text = "暂停状态保存失败；请重试"
-            return
-        }
-        transport.sendTaskPause(task.taskId.orEmpty())
-        renderTask(task)
-    }
-
-    private fun resumeTask() {
-        if (!taskStarted || !taskPaused) return
-        val task = currentTask ?: return
-        taskPaused = false
-        if (!taskStore.save(task, currentStepIndex, photoIdsByStep, awaitingCompletion, draftsByStep, started = true, paused = false, completed = taskCompleted)) {
-            taskPaused = true
-            detail.text = "继续状态保存失败；请重试"
-            return
-        }
-        transport.sendTaskResume(task.taskId.orEmpty())
-        renderTask(task)
-    }
-
-    private fun renderTask(envelope: ProtocolEnvelope) {
-        val payload = ProtocolCodec.payload(envelope, TaskDispatchPayload::class.java) as TaskDispatchPayload
-        title.text = "收到任务：${payload.template.name}"
-        val step = payload.steps.getOrNull(currentStepIndex)
-        val schedule = payload.schedule?.let { "\n日期：${it.date}  时段：${it.timeSlot}${it.shift?.let { shift -> "  班次：$shift" }.orEmpty()}" }.orEmpty()
-        if (step == null) {
-            detail.text = if (taskCompleted) "任务已完成，手机已确认全部步骤保存" else "任务已提交，等待手机端保存"
-            form.removeAllViews()
-            startButton.visibility = View.GONE
-            pauseButton.visibility = View.GONE
-            assetCodeInput.visibility = View.GONE
-            confirmationCheck.visibility = View.GONE
-            noteInput.visibility = View.GONE
-            faultTimeInput.visibility = View.GONE
-            photoButton.isEnabled = false
-            completeButton.isEnabled = false
-            return
-        }
-        if (!taskStarted) {
-            startButton.visibility = View.VISIBLE
-            startButton.text = "开始巡检"
-            startButton.isEnabled = true
-            pauseButton.visibility = View.GONE
-            form.removeAllViews()
-            assetCodeInput.visibility = View.GONE
-            confirmationCheck.visibility = View.GONE
-            noteInput.visibility = View.GONE
-            faultTimeInput.visibility = View.GONE
-            photoButton.isEnabled = false
-            completeButton.isEnabled = false
-            detail.text = "设备：${payload.asset.name}$schedule\n共 ${payload.steps.size} 个步骤\n确认设备和日程后开始巡检"
-            return
-        }
-        if (taskPaused) {
-            startButton.visibility = View.VISIBLE
-            startButton.text = "继续巡检"
-            startButton.isEnabled = true
-            pauseButton.visibility = View.GONE
-            form.removeAllViews()
-            assetCodeInput.visibility = View.GONE
-            confirmationCheck.visibility = View.GONE
-            noteInput.visibility = View.GONE
-            photoButton.isEnabled = false
-            completeButton.isEnabled = false
-            detail.text = "巡检已暂停，当前步骤和草稿已保存；继续后从原步骤恢复"
-            return
-        }
-        startButton.visibility = View.GONE
-        pauseButton.visibility = View.VISIBLE
-        pauseButton.isEnabled = !awaitingStepAck
-        completeButton.isEnabled = !awaitingStepAck
-        photoButton.isEnabled = !awaitingStepAck
-        detail.text = "设备：${payload.asset.name}$schedule\n步骤 ${currentStepIndex + 1}/${payload.steps.size}：${step.title}\n${step.instruction}"
-        renderStepForm(step)
-    }
-
-    private fun renderStepForm(step: InspectionStep) {
-        form.removeAllViews()
-        readingInputs.clear()
-        val savedDraft = draftsByStep[step.id]
-        selectedResult = savedDraft?.result
-        noteInput.setText(savedDraft?.note.orEmpty())
-        faultTimeInput.setText(savedDraft?.faultTime.orEmpty())
-        assetCodeInput.setText(savedDraft?.assetCode.orEmpty())
-        confirmationCheck.isChecked = savedDraft?.confirmed == true
-        assetCodeInput.hint = "请输入或扫描现场资产码"
-        assetCodeInput.visibility = if (step.type == "asset_check") View.VISIBLE else View.GONE
-        confirmationCheck.visibility = if (step.type == "asset_check" || step.type == "review_submit") View.VISIBLE else View.GONE
-        confirmationCheck.text = if (step.type == "review_submit") "我已核对以上巡检记录" else "我已核对设备名称和位置"
-        noteInput.visibility = if (step.requirements.abnormalNoteRequired) View.VISIBLE else View.GONE
-        updateFaultTimeVisibility(step)
-
-        step.fields.forEach { field -> addField(field) }
-        savedDraft?.readings.orEmpty().forEach { (fieldId, value) ->
-            when (val input = readingInputs[fieldId]) {
-                is EditText -> input.setText(value)
-                is Spinner -> {
-                    val position = (0 until input.count).firstOrNull { index ->
-                        input.getItemAtPosition(index)?.toString() == value
-                    }
-                    if (position != null) input.setSelection(position)
-                }
-            }
-        }
-        if (step.requirements.resultRequired) {
-            val label = TextView(this).apply {
-                text = "检查结果"
-                textSize = 17f
-                setTextColor(FG)
-                setPadding(0, 12, 0, 4)
-            }
-            form.addView(label)
-            val resultRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            listOf(
-                "normal" to "正常",
-                "abnormal" to "异常",
-                "shutdown" to "停机",
-                "standby" to "待机",
-                "not_applicable" to "不涉及",
-            ).forEach { (value, labelText) ->
-                resultRow.addView(Button(this).apply {
-                    text = labelText
-                    setOnClickListener {
-                        selectedResult = value
-                        val needsNote = value in setOf("abnormal", "shutdown", "standby", "not_applicable")
-                        noteInput.hint = if (value == "abnormal") "异常说明（必填）" else "状态原因（必填）"
-                        noteInput.visibility = if (needsNote && step.requirements.abnormalNoteRequired) View.VISIBLE else View.GONE
-                        updateFaultTimeVisibility(step)
-                        detail.text = "已选择：$labelText；确认后提交当前步骤"
-                    }
-                })
-            }
-            form.addView(resultRow)
-        }
-    }
-
-    private fun currentReadings(): Map<String, String> = readingInputs.mapValues { (_, view) ->
-        when (view) {
-            is EditText -> view.text.toString()
-            is Spinner -> if (view.selectedItemPosition == 0) "" else view.selectedItem?.toString().orEmpty()
-            else -> ""
-        }
-    }
-
-    private fun currentAssetCode(): String? = assetCodeInput.text.toString().trim().takeIf { it.isNotBlank() }
-
-    private fun currentConfirmed(): Boolean = confirmationCheck.isChecked
-
-    private fun currentFaultTime(): String? = faultTimeInput.text.toString().trim().takeIf { it.isNotBlank() }
-
-    private fun updateFaultTimeVisibility(step: InspectionStep) {
-        val hasSource = currentTask?.let {
-            (ProtocolCodec.payload(it, TaskDispatchPayload::class.java) as TaskDispatchPayload).template.source != null
-        } == true
-        faultTimeInput.visibility = if (hasSource && selectedResult == "abnormal") View.VISIBLE else View.GONE
-    }
-
-    /** Keep a partially entered step recoverable across Activity/SDK restarts. */
-    private fun persistCurrentDraft() {
-        val task = currentTask ?: return
-        val payload = ProtocolCodec.payload(task, TaskDispatchPayload::class.java) as TaskDispatchPayload
-        val step = payload.steps.getOrNull(currentStepIndex) ?: return
-        val readings = currentReadings().filterValues { it.isNotBlank() }
-        val draft = GlassTaskStore.DraftState(
-            result = selectedResult,
-            readings = readings,
-            note = noteInput.text.toString().takeIf { it.isNotBlank() },
-            assetCode = currentAssetCode(),
-            confirmed = currentConfirmed(),
-            faultTime = currentFaultTime(),
-        )
-        draftsByStep[step.id] = draft
-        if (!taskStore.save(task, currentStepIndex, photoIdsByStep, awaitingCompletion, draftsByStep, started = taskStarted, paused = taskPaused, completed = taskCompleted)) {
-            detail.text = "当前步骤草稿保存失败；请重试后再离开页面"
-            return
-        }
-        if (taskStarted && ::transport.isInitialized) {
-            transport.sendStepDraft(
-                task.taskId.orEmpty(),
-                StepDraftPayload(
-                    expectedStepId = step.id,
-                    revision = currentStepIndex + 1,
-                    result = draft.result,
-                    readings = draft.readings,
-                    note = draft.note,
-                    photoIds = photoIdsByStep[step.id].orEmpty(),
-                    assetCode = draft.assetCode,
-                    confirmed = draft.confirmed,
-                    faultTime = draft.faultTime,
-                ),
-            )
-        }
-    }
-
-    private fun addField(field: ReadingField) {
-        form.addView(TextView(this).apply {
-            text = buildString {
-                append(field.label)
-                if (!field.unit.isNullOrBlank()) append(" (${field.unit})")
-            }
-            textSize = 17f
-            setTextColor(FG)
-            setPadding(0, 12, 0, 4)
-        })
-        if (field.kind == "select") {
-            val choices = listOf("请选择") + field.options
-            val spinner = Spinner(this)
-            spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, choices)
-            readingInputs[field.id] = spinner
-            form.addView(spinner)
-        } else {
-            val input = EditText(this).apply {
-                textSize = 17f
-                setTextColor(FG)
-                setHintTextColor(MUTED)
-                hint = if (field.kind == "number") "请输入数值" else "请输入${field.label}"
-                inputType = if (field.kind == "number") {
-                    InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
-                } else {
-                    InputType.TYPE_CLASS_TEXT
-                }
-            }
-            readingInputs[field.id] = input
-            form.addView(input)
-        }
-    }
-
-    private fun completeCurrentStep() {
-        if (taskPaused) {
-            resumeTask()
-            return
-        }
-        if (!taskStarted) {
-            startTask()
-            return
-        }
-        if (awaitingStepAck) return
-        if (awaitingCompletion != null) {
-            retryPendingCompletion()
-            return
-        }
-        val task = currentTask ?: return
-        val payload = ProtocolCodec.payload(task, TaskDispatchPayload::class.java) as TaskDispatchPayload
-        val step = payload.steps.getOrNull(currentStepIndex) ?: return
-        val readings = currentReadings()
-        draftsByStep[step.id] = GlassTaskStore.DraftState(
-            result = selectedResult,
-            readings = readings.filterValues { it.isNotBlank() },
-            note = noteInput.text.toString().takeIf { it.isNotBlank() },
-            assetCode = currentAssetCode(),
-            confirmed = currentConfirmed(),
-            faultTime = currentFaultTime(),
-        )
-        val photoIds = photoIdsByStep[step.id].orEmpty()
-        val errors = buildList {
-            if (step.type == "asset_check") {
-                if (currentAssetCode() != payload.asset.code) {
-                    add("资产码不匹配，请核对目标设备 ${payload.asset.name}（${payload.asset.code}）")
-                }
-                if (!currentConfirmed()) add("请确认设备名称和位置一致")
-            }
-            if (step.type == "review_submit" && !currentConfirmed()) {
-                add("请确认已核对全部巡检记录")
-            }
-            addAll(
-                StepValidator.validate(
-                    step,
-                    selectedResult,
-                    readings,
-                    noteInput.text.toString(),
-                    photoIds,
-                    currentFaultTime(),
-                ),
-            )
-        }
-        if (errors.isNotEmpty()) {
-            detail.text = "不能完成：\n" + errors.joinToString("\n")
-            return
-        }
-        val completion = StepCompletePayload(
-            expectedStepId = step.id,
-            revision = currentStepIndex + 1,
-            result = selectedResult,
-            readings = readings.filterValues { it.isNotBlank() },
-            note = noteInput.text.toString().takeIf { it.isNotBlank() },
-            photoIds = photoIds,
-            assetCode = currentAssetCode(),
-            confirmed = currentConfirmed(),
-            faultTime = currentFaultTime(),
-            completedAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US)
-                .format(java.util.Date()),
-        )
-        awaitingStepAck = true
-        awaitingCompletion = completion
-        if (!taskStore.save(task, currentStepIndex, photoIdsByStep, completion, draftsByStep, started = taskStarted, paused = taskPaused, completed = taskCompleted)) {
-            awaitingStepAck = false
-            awaitingCompletion = null
-            completeButton.isEnabled = true
-            photoButton.isEnabled = true
-            detail.text = "本步骤本地保存失败，未发送；请重试"
-            return
-        }
-        completeButton.isEnabled = false
-        photoButton.isEnabled = false
-        detail.text = "正在等待手机确认保存…"
-        transport.sendStepComplete(task.taskId.orEmpty(), completion)
-        scheduleAckTimeout()
-    }
-
-    private fun retryPendingCompletion(force: Boolean = false) {
-        val task = currentTask ?: return
-        val completion = awaitingCompletion ?: return
-        if (awaitingStepAck && !force) return
-        awaitingStepAck = true
-        completeButton.isEnabled = false
-        photoButton.isEnabled = false
-        detail.text = "正在重试提交 ${completion.expectedStepId}…"
-        transport.sendStepComplete(task.taskId.orEmpty(), completion)
-        scheduleAckTimeout()
-    }
-
-    private fun scheduleAckTimeout() {
-        ackTimeoutHandler.removeCallbacks(ackTimeout)
-        ackTimeoutHandler.postDelayed(ackTimeout, 8_000L)
-    }
-
-    private fun handleStepAck(taskId: String, ack: StepAckPayload): Boolean {
-        val task = currentTask ?: return false
-        val completion = awaitingCompletion ?: return false
-        if (taskId != task.taskId.orEmpty()) return false
-        if (ack.expectedStepId != completion.expectedStepId || ack.revision != completion.revision) return false
-        ackTimeoutHandler.removeCallbacks(ackTimeout)
-        awaitingStepAck = false
-        awaitingCompletion = null
-        if (!ack.accepted) {
-            if (!taskStore.save(task, currentStepIndex, photoIdsByStep, null, draftsByStep, started = taskStarted, paused = taskPaused, completed = taskCompleted)) {
-                detail.text = "手机拒绝本步骤，但眼镜本地状态保存失败；请重试"
-                awaitingCompletion = completion
-                completeButton.isEnabled = true
-                photoButton.isEnabled = true
-                return false
-            }
-            detail.text = "手机未接受本步骤：${ack.reason.orEmpty()}"
-            completeButton.isEnabled = true
-            photoButton.isEnabled = true
-            return true
-        }
-        currentStepIndex++
-        val completedDraft = draftsByStep.remove(completion.expectedStepId)
-        if (!taskStore.save(task, currentStepIndex, photoIdsByStep, null, draftsByStep, started = taskStarted, paused = taskPaused, completed = taskCompleted)) {
-            // Keep the original completion so a retry is idempotent after the
-            // phone has already accepted it.
-            currentStepIndex--
-            if (completedDraft != null) draftsByStep[completion.expectedStepId] = completedDraft
-            awaitingCompletion = completion
-            detail.text = "手机已确认，但眼镜本地保存失败；请重试同步"
-            completeButton.isEnabled = true
-            photoButton.isEnabled = true
-            return false
-        }
-        renderTask(task)
-        return true
-    }
-
-    private fun capturePhoto() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-            return
-        }
-        captureCurrentPhoto()
-    }
-
-    private fun captureCurrentPhoto() {
-        val task = currentTask ?: return
-        val payload = ProtocolCodec.payload(task, TaskDispatchPayload::class.java) as TaskDispatchPayload
-        val step = payload.steps.getOrNull(currentStepIndex) ?: return
-        photoCapture.captureAndSend(task.taskId.orEmpty(), step.id)
-    }
-
-    private fun handlePhotoAck(taskId: String, ack: PhotoAckPayload): Boolean {
-        val task = currentTask ?: return false
-        if (taskId != task.taskId.orEmpty()) return false
-        val stepId = pendingPhotoSteps[ack.photoId] ?: return false
-        if (!ack.accepted) {
-            // A negative ACK is terminal for this photo. Invalid bytes and
-            // task mismatches must not remain in the outbox and retry forever.
-            if (!photoCapture.markAcknowledged(ack.photoId)) {
-                detail.text = "照片拒绝结果未能落盘，等待重试"
-                return false
-            }
-            pendingPhotoSteps.remove(ack.photoId)
-            detail.text = "照片未被手机接受：${ack.reason.orEmpty()}"
-            return true
-        }
-        val nextPhotos = photoIdsByStep.mapValues { (_, ids) -> ids.toMutableList() }.toMutableMap()
-        val ids = nextPhotos.getOrPut(stepId) { mutableListOf() }
-        if (ack.photoId !in ids) ids += ack.photoId
-        if (!taskStore.save(task, currentStepIndex, nextPhotos, awaitingCompletion, draftsByStep, started = taskStarted, paused = taskPaused, completed = taskCompleted)) {
-            detail.text = "照片已收到确认，但眼镜本地保存失败；请重试"
-            return false
-        }
-        // Remove the durable outbox item only after the task snapshot is safe.
-        if (!photoCapture.markAcknowledged(ack.photoId)) {
-            detail.text = "照片确认已收到，但待发送队列清理失败；将自动重试"
-            return false
-        }
-        pendingPhotoSteps.remove(ack.photoId)
-        photoIdsByStep.clear()
-        photoIdsByStep.putAll(nextPhotos)
-        detail.text = "本步骤照片 ${ids.size} 张已校验保存"
-        return true
-    }
-
-    private fun handleTaskComplete(taskId: String, payload: TaskCompletePayload): Boolean {
-        val task = currentTask ?: return false
-        if (taskId != task.taskId.orEmpty()) return false
-        if (!payload.accepted) {
-            detail.text = "手机暂未确认任务完成：${payload.reason.orEmpty()}"
-            // task.complete keeps one stable commandId across retries. Do not
-            // put a negative terminal notice in the replay ledger, otherwise
-            // a later accepted retry with the same commandId could be hidden.
-            return false
-        }
-        val dispatch = runCatching {
-            ProtocolCodec.payload(task, TaskDispatchPayload::class.java) as TaskDispatchPayload
-        }.getOrNull() ?: return false
-        if (currentStepIndex != dispatch.steps.size || awaitingStepAck || awaitingCompletion != null) {
-            detail.text = "手机发送了过早的任务完成通知，已等待本地步骤确认"
-            return false
-        }
-        if (taskCompleted) {
-            detail.text = "任务已完成，手机已确认全部步骤保存"
-            return true
-        }
-        taskCompleted = true
-        if (!taskStore.save(task, currentStepIndex, photoIdsByStep, null, draftsByStep, started = taskStarted, paused = taskPaused, completed = true)) {
-            taskCompleted = false
-            detail.text = "手机已确认任务完成，但眼镜本地状态保存失败；将等待重试"
-            return false
-        }
-        renderTask(task)
-        return true
-    }
-
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            when (event.keyCode) {
-                // Glass3's temple swipe is delivered as a DPAD event. Keep
-                // it at the UI-navigation layer so a swipe never bypasses
-                // validation by submitting a step implicitly.
-                KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                    if (moveFocus(forward = true)) return true
-                }
-                KeyEvent.KEYCODE_DPAD_LEFT -> {
-                    if (moveFocus(forward = false)) return true
-                }
-                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER -> {
-                    completeCurrentStep()
-                    return true
-                }
-                KeyEvent.KEYCODE_BACK -> {
-                    finish()
-                    return true
-                }
-            }
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    private fun moveFocus(forward: Boolean): Boolean {
-        val focused = window.decorView.findFocus()
-        val direction = if (forward) View.FOCUS_RIGHT else View.FOCUS_LEFT
-        val candidate = focused?.focusSearch(direction)
-            ?: if (forward) startButton else completeButton
-        if (candidate.visibility != View.VISIBLE || !candidate.isEnabled) {
-            return false
-        }
-        candidate.requestFocus()
-        candidate.post { candidate.parent?.requestChildFocus(candidate, candidate) }
-        return true
+        }, ContextCompat.RECEIVER_EXPORTED)
     }
 
     override fun onResume() {
         super.onResume()
-        // A field inspection can pause while waiting for a reading or photo;
-        // the near-eye display must remain available for the active step.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
@@ -913,10 +127,723 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        visible = false
+        unregisterReceiver(receiver)
+        if (cameraRequest != null) {
+            stopCamera()
+            event { if (job?.capture != null) render() }
+        }
+        // Draft mutations are submitted on every edit. Never sample a hidden view.
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        ackTimeoutHandler.removeCallbacks(ackTimeout)
-        if (::photoCapture.isInitialized) photoCapture.release()
-        if (::transport.isInitialized) transport.release()
+        closed = true
+        main.removeCallbacksAndMessages(null)
+        lens?.close()
+        relay.close()
+        link?.release()
         super.onDestroy()
+    }
+
+    private fun event(block: () -> Unit) {
+        if (closed) return
+        if (screen.busy) {
+            if (events.size < 128) events.addLast(block)
+            return
+        }
+        block()
+    }
+
+    private fun <T> io(label: String, work: () -> T, failure: (Throwable) -> Unit = {
+        screen.error("保存失败，进度未变。检查空间或证据后重试")
+    }, ok: (T) -> Unit) {
+        check(!screen.busy)
+        screen.busy = true
+        screen.status(label)
+        disk.execute {
+            val result = runCatching(work)
+            main.post {
+                if (closed) return@post
+                screen.busy = false
+                screen.status("")
+                result.fold(ok, failure)
+                while (!closed && !screen.busy && events.isNotEmpty()) events.removeFirst().invoke()
+            }
+        }
+    }
+
+    private fun restore() {
+        restoring = true
+        var failures = 0
+        screen.show("巡检工作台", "正在恢复本机记录", emptyList()) { finish() }
+        io("读取中", {
+            val c = Building4Catalog(assets.open("building4-catalog.json").bufferedReader())
+            val jobs = store.load { failures++ }
+            Triple(c, jobs, jobs.firstOrNull { it.finished == null }?.let(store::damaged).orEmpty())
+        }, {
+            screen.show("记录或目录无法读取", "原文件已保留。请检查存储，联系管理员恢复备份，勿清除数据。",
+                listOf(Action("重新读取", ::restore), Action("退出", ::finish))) { finish() }
+        }) { (c, jobs, invalid) ->
+            unreadable = failures
+            restoring = false
+            catalog = c
+            damaged = invalid
+            history.clear()
+            history.addAll(jobs.filter { it.finished != null })
+            job = jobs.firstOrNull { it.finished == null }
+            val saved = job
+            if (saved == null) home() else {
+                render()
+                if (unreadable > 0) screen.error("另有 ${unreadable} 份记录损坏，已保留，暂停新建")
+                if (invalid.isNotEmpty()) screen.error("照片缺失或损坏，当前项请重拍，历史请核对原件")
+                if (!saved.local) {
+                    receiving = true
+                    connect()
+                    retryPending(saved)
+                }
+            }
+        }
+    }
+
+    private fun persist(next: Job, failure: ((Throwable) -> Unit)? = null, ok: () -> Unit = { render() }) {
+        val before = job
+        io("正在保存…", { store.save(before, next) }, {
+            if (failure != null) failure(it)
+            else if (it is IllegalArgumentException && it.message?.startsWith("第 ") == true) screen.error(it.message.orEmpty())
+            else screen.error("保存失败，请核对空间和照片后重试")
+        }) { saved ->
+            job = saved
+            if (before == null) retryCount = 0
+            screen.status("本机已保存")
+            if (saved.finished != null) {
+                history.add(0, saved)
+                main.removeCallbacks(timeout)
+            }
+            ok()
+        }
+    }
+
+    private fun home() {
+        if (job?.finished == null && job != null) { render(); return }
+        job = null
+        receiving = false
+        damaged = emptySet()
+        link?.release()
+        link = null
+        screen.progress("四号楼  /  ${if (catalog.isDemo) "演示台账" else "现场台账"}")
+        if (unreadable > 0) {
+            screen.show("有 ${unreadable} 份记录损坏", "已保留原文件。可查看完好报告。请联系管理员修复后再建单，勿清除数据。",
+                buildList {
+                    add(Action("重新读取", ::restore))
+                    if (history.isNotEmpty()) add(Action("查看完好报告", ::reports))
+                    add(Action("退出", ::finish))
+                }) { finish() }
+            return
+        }
+        screen.show("巡检工作台", "左右滑动选择，单击确认。\n本机巡检可离线保存。", listOf(
+            Action("本机巡检", ::templates),
+            Action("接收手机任务") {
+                receiving = true
+                screen.show("接收手机任务", "请在 Android 手机选择本机并派单。收到任务后需手动开始。",
+                    listOf(Action("重新连接", ::connect), Action("返回", ::home)), onBack = ::home)
+                connect()
+            },
+            Action("历史报告", ::reports),
+            Action("设备检查", ::device),
+        )) { finish() }
+    }
+
+    private fun device() {
+        val sdk = runCatching { GlassSdk.isReady() }.getOrDefault(false)
+        val cameraGranted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val facts = listOf("${Build.MODEL}  ·  API ${Build.VERSION.SDK_INT}", Build.DISPLAY,
+            Build.SUPPORTED_ABIS.joinToString(), "应用 ${BuildConfig.VERSION_NAME} · SDK 2.2.2-E",
+            "企业服务${if (sdk) "已绑定" else "未绑定"}", "相机权限${if (cameraGranted) "已授予" else "未授予"}",
+            "建议企业 OTA 1.25.e005-20261016-150203 及以上", "系统类型、服务授权和成像需现场核验")
+        readPages(screen, "设备检查", facts.joinToString("\n"), ::home)
+    }
+
+    private fun choose(title: String, detail: String, choices: List<String>, back: () -> Unit, pick: (Int) -> Unit) {
+        screen.show(title, detail, choices.mapIndexed { index, text -> Action(text) { pick(index) } }, onBack = back)
+    }
+
+    private fun templates() {
+        val templates = catalog.listTemplates()
+        choose("本机巡检", "选择模板 · 共 ${templates.size} 套", templates.map { it.name }, ::home) { i ->
+            val template = templates[i]
+            val assets = catalog.listAssets(template.id)
+            choose("选择设备", template.name, assets.map { it.name + "  " + it.code }, ::templates) { a ->
+                configure(template, assets[a])
+            }
+        }
+    }
+
+    private fun configure(template: Building4Catalog.TemplateOption, asset: Building4Catalog.AssetOption) {
+        val id = "glass-" + uuid()
+        var date = LocalDate.now().toString()
+        var time: String? = null
+        var shift: String? = null
+        var user: InspectionAssignee? = null
+        var engineer: String? = null
+        val people = catalog.listAssignees()
+        val slots = catalog.listTimeSlots(template.id)
+        val shifts = listOf("白班", "夜班")
+        fun show(focus: Int = 0) {
+            val actions = mutableListOf(
+                Action("日期  $date") {
+                    TempleEditor(screen, "实际日历日期", "date", date, { value, again -> date = value; again() }) { show() }.open()
+                },
+                Action("时段  ${time ?: "请选择"}") {
+                    choose("计划时段", "03:00 按实际日历日记录", slots, { show(1) }) { time = slots[it]; show(2) }
+                },
+                Action("班次  ${shift ?: "请选择"}") {
+                    choose("选择班次", date, shifts, { show(2) }) { shift = shifts[it]; show(3) }
+                },
+                Action("执行人  ${user?.name ?: "请选择"}") {
+                    choose("选择执行人", asset.name, people.map { it.name }, { show(3) }) { user = people[it]; show(4) }
+                },
+            )
+            if (catalog.supportsEngineer(template.id)) actions += Action("值班工程师  ${engineer ?: "选填"}") {
+                choose("值班工程师", "仅记录姓名，不表示签字或审批", listOf("不填写") + people.map { it.name },
+                    { show(4) }) { engineer = people.getOrNull(it - 1)?.name; show(5) }
+            }
+            actions += Action("创建并开始巡检") {
+                when {
+                    runCatching { LocalDate.parse(date).year in 1..9999 }.getOrDefault(false).not() -> screen.error("请输入合法日期 yyyy-MM-dd", "日期")
+                    time == null -> screen.error("请选择时段", "时段")
+                    shift == null -> screen.error("请选择班次", "班次")
+                    user == null -> screen.error("请选择执行人", "执行人")
+                    else -> {
+                        val task = catalog.loadTask(template.id, asset.id, id, checkNotNull(user),
+                            InspectionSchedule(date, checkNotNull(time), shift, engineer))
+                        persist(Job(id, task, true))
+                    }
+                }
+            }
+            screen.show("本机 · ${template.name}", "${asset.name}  ${asset.code}\n${asset.location}\n$date  ${time.orEmpty()} ${shift.orEmpty()}",
+                actions, focus, onBack = ::templates)
+        }
+        show()
+    }
+
+    internal fun connection() = link ?: RokidGlassTransport(applicationContext).apply {
+        onStatus = { msg -> main.post { if (!closed && !screen.busy) screen.status(msg) } }
+        onDispatch = { envelope -> event { accept(envelope) } }
+        onStepAck = { id, ack -> event { stepAck(id, ack) } }
+        onPhotoAck = { id, ack -> event { photoAck(id, ack) } }
+        onTaskComplete = { id, terminal -> event {
+            val current = job
+            if (current != null && id == current.id && !current.local) {
+                if (!terminal.accepted) screen.error(terminal.reason ?: "手机未确认终态")
+                else current.receiveTerminal().takeUnless { it === current }?.let { persist(it) }
+            }
+        } }
+        onReady = { event {
+            job?.takeIf { !it.local && it.finished == null }?.let { saved ->
+                when {
+                    !saved.started -> sendTaskAck(saved.id)
+                    saved.paused -> sendTaskPause(saved.id)
+                    else -> sendTaskResume(saved.id)
+                }
+                retryPending(saved)
+                retryPhotos(saved)
+            }
+        } }
+    }.also { link = it }
+
+    private fun connect() {
+        val permissions = buildList {
+            if (Build.VERSION.SDK_INT >= 31) addAll(listOf(Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE))
+            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            else addAll(listOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
+        }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (permissions.isEmpty()) connection().initialize() else requestPermissions(permissions.toTypedArray(), PHONE_PERMISSION)
+    }
+
+    internal fun accept(envelope: ProtocolEnvelope) {
+        if (restoring) return
+        val id = envelope.taskId ?: return
+        val task = runCatching {
+            require(TaskGuard.validateDispatchEnvelope(envelope).isEmpty())
+            ProtocolCodec.payload(envelope, TaskDispatchPayload::class.java) as TaskDispatchPayload
+        }.getOrNull()
+        val existing = (history + listOfNotNull(job)).find { it.id == id }
+        val reason = when {
+            task == null -> "无效派单"
+            existing != null -> if (!existing.local && existing.task == task) null else "同一任务编号内容冲突"
+            !receiving || job != null -> "已有任务或未进入接收页"
+            else -> catalog.validateImportedTask(task).firstOrNull()
+        }
+        if (reason != null || existing != null) {
+            link?.sendTaskAck(id, reason == null, reason, retryable = existing == null && job != null)
+            return
+        }
+        persist(Job(id, checkNotNull(task), false), {
+            screen.error("未能保存手机任务，请重试")
+            link?.sendTaskAck(id, false, "眼镜存储暂不可用", retryable = true)
+        }) {
+            render()
+            link?.sendTaskAck(id)
+        }
+    }
+
+    private fun stepAck(id: String, ack: StepAckPayload) {
+        val saved = job?.takeIf { it.id == id && !it.local } ?: return
+        val next = saved.acknowledge(ack)
+        if (next === saved) {
+            if (saved.pending != null && ack.requestId == null) screen.error("回执无请求编号，请配套升级手机端")
+            return
+        }
+        persist(next) {
+            retryCount = 0
+            main.removeCallbacks(timeout)
+            render()
+            if (!ack.accepted) screen.error(ack.reason ?: "手机已拒绝，请修正")
+            if (next.waitingTerminal) retryPending(checkNotNull(job))
+        }
+    }
+
+    private fun retryPending(saved: Job, timedOut: Boolean = false) {
+        if (saved.local || saved.finished != null || saved.id != job?.id) return
+        val immutable = saved.recovery
+        if (immutable == null && !saved.waitingTerminal) return
+        main.removeCallbacks(timeout)
+        if (timedOut) {
+            if (!saved.waitingTerminal || retryCount >= 4) {
+                screen.error("待确认，可重试原记录")
+                return
+            }
+            retryCount++
+        }
+        if (immutable == null) link?.sendTaskResume(saved.id) else link?.sendStepComplete(saved.id, immutable)
+        main.postDelayed(timeout, 8_000L)
+    }
+
+    private val results = mapOf("normal" to "正常", "abnormal" to "异常", "standby" to "待机",
+        "shutdown" to "关机", "not_applicable" to "不涉及")
+
+    private fun details(saved: Job) = with(saved.task) {
+        listOfNotNull(template.name, asset.name, asset.code, asset.location, assignee.name,
+            schedule?.let { "${it.date}  ${it.timeSlot}  ${it.shift.orEmpty()}" },
+            schedule?.engineer?.let { "值班工程师 $it（非签字）" },
+            template.source?.let { "${it.file} 第${it.page}页 ${it.section}" },
+            "${saved.mode} · ${saved.demo}", saved.id).joinToString("\n")
+    }
+
+    private fun render(focus: Int = 0) {
+        val saved = job ?: return home()
+        val task = saved.task
+        val asset = task.asset
+        screen.progress("${saved.demo} · ${saved.mode}   ${saved.index}/${task.steps.size}   ${asset.name}")
+        when {
+            saved.finished != null -> report(saved, ::home)
+            saved.pending != null || saved.waitingTerminal -> {
+                val original = saved.recovery
+                val message = if (original == null) "旧版末项详情缺失，请从原手机恢复原单并重发终态"
+                    else if (saved.waitingTerminal) "末项已确认，正在核对手机归档"
+                    else "原记录已锁定，等待手机确认。\n${summary(saved, original).take(32)}"
+                val actions = buildList {
+                    if (original != null) {
+                        add(Action("查看原记录") {
+                            readPages(screen, "待确认", summary(saved, original)) { render() }
+                        })
+                        add(Action("重试原记录") { retryCount = 0; retryPending(saved); screen.status("仍待手机确认") })
+                    }
+                    if (original == null) add(Action("重查终态") { retryCount = 0; retryPending(saved) })
+                    add(Action("重连手机", ::connect))
+                    add(Action("保存退出", ::finish))
+                }
+                screen.show("待手机确认", message, actions) { finish() }
+            }
+            !saved.started || saved.paused -> {
+                val step = checkNotNull(saved.current)
+                screen.show(if (saved.paused) "已暂停" else "收到手机任务",
+                    "${asset.name}  ${task.assignee.name}\n${step.title}\n待发照片 ${saved.sending.size} 张${if (saved.capture != null) " · 待处理拍摄" else ""}",
+                    listOf(Action(if (saved.started) "继续巡检" else "开始巡检") {
+                        persist(saved.copy(started = true, paused = false)) {
+                            if (!saved.local) {
+                                if (saved.paused) link?.sendTaskResume(saved.id) else link?.sendTaskStart(saved.id)
+                            }
+                            render()
+                        }
+                    }, Action("任务详情") { readPages(screen, "任务", details(saved)) { render() } },
+                        Action("保存退出", ::finish))) { finish() }
+            }
+            else -> form(saved, focus)
+        }
+    }
+
+    private fun pause(exit: Boolean = false) {
+        val saved = job?.takeIf { it.editable } ?: return
+        stopCamera()
+        persist(saved.copy(paused = true)) {
+            if (!saved.local) link?.sendTaskPause(saved.id)
+            if (exit) finish() else render()
+        }
+    }
+
+    private fun leave() {
+        screen.show("退出巡检", "当前步骤不会提交。未完成的拍摄会保留待处理标记。", listOf(
+            Action("返回当前项") { render() }, Action("保存并退出") { pause(true) }, Action("暂停巡检") { pause() }
+        )) { render() }
+    }
+
+    private fun readingLabel(field: ReadingField): String = buildString {
+        append(field.label)
+        if (!field.unit.isNullOrBlank()) append(" ${field.unit}")
+        field.min?.let { append(if (field.minExclusive) " >" else " ≥"); append(it) }
+        field.max?.let { append(if (field.maxExclusive) " <" else " ≤"); append(it) }
+        field.expected?.let { append(" 标准 $it") }
+    }
+
+    private fun draft(saved: Job, value: Draft, ok: () -> Unit) {
+        if (!saved.editable || saved !== job) return
+        persist(saved.copy(draft = value)) {
+            ok()
+            if (!saved.local) link?.sendStepDraft(saved.id, StepDraftPayload(checkNotNull(saved.current).id,
+                saved.index + 1, value.result, value.readings, value.note, saved.currentPhotos.filter {
+                    it.photoId !in saved.sending && it.photoId !in saved.rejected
+                }.map { it.photoId }, value.assetCode, value.confirmed, value.faultTime))
+        }
+    }
+
+    private fun form(saved: Job, focus: Int) {
+        val step = checkNotNull(saved.current)
+        val d = saved.draft
+        val actions = mutableListOf<Action>()
+        val asset = saved.task.asset
+        val review = step.type == "review_submit"
+        val intro = when (step.type) {
+            "asset_check" -> "${asset.name} · ${asset.code}\n${asset.location}\n核对设备，输入现场资产码"
+            "review_submit" -> "核对设备、逐项记录、状态原因和照片，再勾选确认。"
+            else -> step.instruction
+        }
+        fun edit(label: String, kind: String, value: String?, update: (Draft, String) -> Draft) {
+            val index = actions.size
+            actions += Action("$label  ${value?.takeLast(15)?.ifBlank { null } ?: "未填"}") {
+                TempleEditor(screen, label, kind, value.orEmpty(), { text, again ->
+                    val bound = job
+                    if (bound != null && bound.id == saved.id && bound.index == saved.index)
+                        draft(bound, update(bound.draft, text), again)
+                }) { render(index) }.open()
+            }
+        }
+        if (step.type == "asset_check") edit("现场资产码", "code", d.assetCode) { old, text ->
+            old.copy(assetCode = text, confirmed = false)
+        }
+        if (review) {
+            actions += Action("逐项复核 · ${saved.index} 条") { records(saved) { render() } }
+            actions += Action("报告预览") { report(saved) { render() } }
+        }
+        if (step.type != "photo_check") {
+            val index = actions.size
+            actions += Action((if (d.confirmed) "[已勾选] " else "[未勾选] ") +
+                if (review) "已逐项核对全部记录" else "设备名称和位置相符") {
+                draft(saved, d.copy(confirmed = !d.confirmed)) { render(index) }
+            }
+        }
+        for (field in step.fields) {
+            val current = d.readings[field.id]
+            val index = actions.size
+            if (field.kind == "select") {
+                actions += Action("${field.label}  ${current ?: "请选择"}") {
+                    choose(field.label, readingLabel(field), field.options, { render(index) }) {
+                        draft(saved, d.copy(readings = d.readings + (field.id to field.options[it]))) { render(index) }
+                    }
+                }
+            } else edit(readingLabel(field), field.kind, current) { old, text ->
+                old.copy(readings = old.readings + (field.id to text))
+            }
+        }
+        if (step.type == "photo_check" || step.requirements.resultRequired) {
+            val index = actions.size
+            val options = StepValidator.allowedResults(saved.task.template)
+            actions += Action("检查结果  ${results[d.result] ?: "请选择"}") {
+                choose("检查结果", step.title, options.map { results.getValue(it) }, { render(index) }) {
+                    val result = options[it]
+                    draft(saved, d.copy(result = result,
+                        faultTime = d.faultTime.takeIf { result == "abnormal" },
+                        note = d.note.takeIf { result == d.result })) { render(index) }
+                }
+            }
+            if (d.result != null && d.result != "normal") {
+                edit("说明 / 原因", "text", d.note) { old, text -> old.copy(note = text) }
+            }
+            if (d.result == "abnormal") edit("故障时间 HH:mm", "time", d.faultTime) { old, text ->
+                old.copy(faultTime = text)
+            }
+        }
+        if (step.type == "photo_check" || step.requirements.minPhotos > 0) {
+            if (saved.capture == null) {
+                actions += Action("拍照  已有 ${saved.currentPhotos.size} · 至少 ${step.requirements.minPhotos} 张") { capture(saved) }
+            } else {
+                if (cameraRequest == null) actions += Action("重拍未完成照片") { capture(saved) }
+                actions += Action("放弃本次拍摄") {
+                    stopCamera()
+                    persist(saved.copy(capture = null))
+                }
+            }
+            saved.currentPhotos.forEachIndexed { i, meta ->
+                val state = when (meta.photoId) {
+                    in damaged -> "损坏"
+                    in saved.sending -> "待确认"
+                    in saved.rejected -> "被拒"
+                    else -> if (saved.local) "本机已存" else "手机已确认"
+                }
+                actions += Action("照片 ${i + 1}  $state") { managePhoto(saved, meta) }
+            }
+        }
+        actions += Action(if (review) "最终提交" else "完成本项") {
+            val payload = saved.candidate()
+            val error = saved.errors(payload).firstOrNull()
+            if (error != null) {
+                val target = when {
+                    "资产码" in error -> "现场资产码"
+                    "照片" in error || "拍摄" in error -> when {
+                        saved.capture != null -> "放弃"
+                        saved.sending.isNotEmpty() || saved.rejected.isNotEmpty() -> "照片 "
+                        else -> "拍照"
+                    }
+                    "时间" in error -> "故障时间"
+                    "确认" in error -> "[未勾选]"
+                    d.result == "normal" && ("标准" in error || "超" in error || "下限" in error) -> "检查结果"
+                    "说明" in error || "原因" in error -> "说明"
+                    else -> step.fields.firstOrNull { it.label in error }?.label ?: "检查结果"
+                }
+                screen.error(error, target)
+            } else {
+                persist(saved.submit(payload)) {
+                    render()
+                    if (!saved.local) { retryCount = 0; retryPending(checkNotNull(job)) }
+                }
+            }
+        }
+        actions += Action("完整说明与标准") {
+            readPages(screen, "步骤详情", (listOf(step.title, intro) + step.fields.map(::readingLabel)).joinToString("\n")) { render() }
+        }
+        actions += Action("任务与设备") { readPages(screen, "任务", details(saved)) { render() } }
+        if (!saved.local) actions += Action("重连手机", ::connect)
+        actions += Action("暂停巡检") { pause() }
+        screen.show("${saved.index + 1}  ${step.title}", intro.take(50), actions, focus, onBack = ::leave)
+        if (saved.capture != null) screen.error(if (cameraRequest == null) "拍摄未完成，重拍或明确放弃" else "拍摄中，可放弃")
+    }
+
+    private fun summary(saved: Job, payload: StepCompletePayload): String {
+        val step = saved.task.steps[payload.revision - 1]
+        return buildList {
+            add(step.title)
+            payload.assetCode?.let { add("核验 $it") }
+            add(step.instruction)
+            step.fields.forEach {
+                add("${readingLabel(it)}  实测 ${payload.readings[it.id]?.ifBlank { null } ?: "未填"}${it.unit.orEmpty()}")
+            }
+            payload.result?.let { add("结果  ${results[it]}") }
+            payload.note?.let { add("说明  $it") }
+            payload.faultTime?.let { add("故障时间  $it") }
+            add(if (payload.confirmed) "已确认" else "未确认")
+            payload.completedAt?.let { add(it) }
+            add("照片 ${payload.photoIds.size} 张")
+        }.joinToString("\n")
+    }
+
+    private fun records(saved: Job, index: Int = 0, back: () -> Unit) {
+        val step = saved.task.steps[index]
+        val entry = saved.records[step.id]
+        val detail = entry?.let { summary(saved, it) } ?: "旧版缺少本项详情，请查原手机历史报告"
+        val actions = buildList {
+            add(Action("查看完整记录") { readPages(screen, "记录详情", detail) { records(saved, index, back) } })
+            entry?.photoIds?.forEachIndexed { i, id ->
+                add(Action("查看照片 ${i + 1}") { showPhoto(saved.photos.getValue(id)) { records(saved, index, back) } })
+            }
+            if (index + 1 < saved.index) add(Action("下一项") { records(saved, index + 1, back) })
+            if (index > 0) add(Action("上一项") { records(saved, index - 1, back) })
+            add(Action("返回", back))
+        }
+        screen.show("只读  ${index + 1}/${saved.index}", if (entry == null) detail else
+            "${step.title}\n${results[entry.result] ?: "核对记录"}  ${entry.note.orEmpty().take(12)}\n照片 ${entry.photoIds.size} 张", actions, onBack = back)
+    }
+
+    private fun reports() {
+        if (history.isEmpty()) { screen.error("暂无已完成任务"); return }
+        choose("历史报告", "按完成时间排列 · 共 ${history.size} 份", history.map {
+            "${it.task.asset.name}  ${it.task.schedule?.date.orEmpty()} ${it.task.schedule?.timeSlot.orEmpty()}  ${it.id.takeLast(6)}"
+        }, ::home) { report(history[it], ::reports) }
+    }
+
+    private fun report(saved: Job, back: () -> Unit) {
+        val final = saved.finished != null
+        val report = saved.report ?: saved.preview()
+        val title = when {
+            !final -> "进行中 · 预览"
+            saved.local -> "本机已保存 · 最终报告"
+            else -> "手机已确认 · 最终报告"
+        }
+        val stats = "异常 ${report.abnormalStepCount}  关机 ${report.shutdownStepCount}  待机 ${report.standbyStepCount}\n" +
+            "不涉及 ${report.notApplicableStepCount}  关注 ${report.flaggedStepCount}"
+        screen.progress("${saved.demo} · ${saved.mode}  ${saved.task.asset.name}")
+        val actions = buildList {
+            add(Action("查看任务与人员") {
+                readPages(screen, "报告信息", details(saved) + "\n" + saved.finished.orEmpty()) { report(saved, back) }
+            })
+            add(Action("逐项查看") { records(saved) { report(saved, back) } })
+            if (saved.report != null) add(Action("导出本单与照片") {
+                screen.show("确认导出", "仅本单，写入共享下载目录。\n现场请用受控设备，取回后清理临时副本。", listOf(
+                    Action("取消") { report(saved, back) },
+                    Action("确认导出") {
+                        io("导出中…", { exportReport(this@MainActivity, saved.report, store) },
+                            { screen.error(it.message?.takeIf { m -> m.startsWith("第 ") } ?: "导出失败，请检查可用空间和下载权限") }) { name ->
+                            screen.show("导出成功", "Download/Glass3\n$name", listOf(Action("返回") { report(saved, back) })) {
+                                report(saved, back)
+                            }
+                        }
+                    }
+                )) { report(saved, back) }
+            })
+            add(Action(if (back == ::home) "返回主页" else "返回", back))
+        }
+        screen.show(title, "${saved.task.asset.name}\n$stats", actions, onBack = back)
+        if (saved.legacyCount > 0) screen.error("旧版详情缺失，统计不全，请查原手机记录")
+    }
+
+    private fun capture(saved: Job) {
+        if (cameraRequest != null || !saved.editable) return
+        val request = Capture(saved.id, checkNotNull(saved.current).id, uuid())
+        persist(saved.copy(capture = request.token)) {
+            if (!visible) { render(); return@persist }
+            cameraRequest = request
+            render()
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                permission = ++permissionCode to request
+                requestPermissions(arrayOf(Manifest.permission.CAMERA), permissionCode)
+            } else beginCapture(request)
+        }
+    }
+
+    private fun beginCapture(request: Capture) {
+        fun start() {
+            if (cameraRequest != request || !request.matches(job) || !visible) return
+            val device = lens ?: GlassPhotoCapture(filesDir, camera ?: RokidCamera).also { lens = it }
+            device.take(request) { photo ->
+                event {
+                    if (request != cameraRequest || !request.matches(job)) {
+                        if (photo != null) disk.execute { store.photo(photo).delete() }
+                        return@event
+                    }
+                    cameraRequest = null
+                    if (photo == null) {
+                        render()
+                        screen.error("拍照超时或文件无效，请重拍或放弃")
+                    } else {
+                        val saved = checkNotNull(job)
+                        persist(saved.copy(capture = null, photos = saved.photos + (photo.photoId to photo),
+                            sending = if (saved.local) saved.sending else saved.sending + photo.photoId), {
+                            disk.execute { store.photo(photo).delete() }
+                            render()
+                            screen.error("照片关联失败，请检查存储后重拍")
+                        }) {
+                            render()
+                            retryPhotos(checkNotNull(job))
+                        }
+                    }
+                }
+            }
+        }
+        if (camera != null) start() else {
+            var ready = false
+            connection().cameraService {
+                ready = true
+                start()
+            }
+            main.postDelayed({
+                if (!ready && cameraRequest == request) {
+                    stopCamera()
+                    render()
+                    screen.error("相机服务不可用，请检查企业系统或放弃")
+                }
+            }, 10_000)
+        }
+    }
+
+    private fun stopCamera() {
+        permission = null
+        cameraRequest = null
+        lens?.cancel()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        if (requestCode == PHONE_PERMISSION) {
+            if (receiving && granted) connection().initialize() else screen.error("手机通信未获权限，可在系统设置授权后重试")
+            return
+        }
+        val request = permission?.takeIf { it.first == requestCode }?.second ?: return
+        permission = null
+        if (!request.matches(job) || request != cameraRequest) return
+        if (granted && visible) beginCapture(request) else {
+            stopCamera()
+            render()
+            screen.error("相机未获授权，请重拍或放弃。必拍项仍需照片")
+        }
+    }
+
+    private fun retryPhotos(saved: Job, manualId: String? = null) {
+        if (saved.local) return
+        saved.sending.forEach { id ->
+            val meta = saved.photos.getValue(id)
+            relay.send(store.photo(meta), meta, { link?.sendMetadata(saved.id, meta) }, id == manualId)
+        }
+    }
+
+    private fun photoAck(id: String, ack: PhotoAckPayload) {
+        val saved = job?.takeIf { it.id == id && !it.local && ack.photoId in it.sending } ?: return
+        val next = saved.photoAck(ack)
+        if (next === saved) {
+            screen.error("手机暂未保存照片，原图已保留，可重发")
+            return
+        }
+        persist(next) {
+            relay.stop(ack.photoId)
+            render()
+            if (!ack.accepted) screen.error("手机拒绝照片，请重拍或放弃")
+        }
+    }
+
+    private fun showPhoto(meta: PhotoUploadPayload, back: () -> Unit) {
+        io("核对照片…", { EvidenceArchive.preview(store.photo(meta), meta) }, {
+            screen.error("照片缺失或损坏，无法预览")
+        }) { bitmap ->
+            screen.show("照片  ${meta.width} × ${meta.height}", "", listOf(Action("返回", back)), picture = bitmap, onBack = back)
+        }
+    }
+
+    private fun managePhoto(saved: Job, meta: PhotoUploadPayload) {
+        val id = meta.photoId
+        val choices = buildList {
+            add(Action("查看照片") { showPhoto(meta) { managePhoto(saved, meta) } })
+            if (id in saved.sending) add(Action("重发原图") { retryPhotos(saved, id); render() })
+            if (saved.capture == null) add(Action("重拍替换") { discard(saved, id, true) })
+            add(Action("放弃此照片") { discard(saved, id, false) })
+            add(Action("返回") { render() })
+        }
+        screen.show("未提交的照片", "仅影响当前项。提交后不可修改。", choices) { render() }
+    }
+
+    private fun discard(saved: Job, id: String, retake: Boolean) {
+        if (saved !== job || !saved.editable) return
+        val meta = saved.photos.getValue(id)
+        screen.show("移除本项照片", "确认放弃所选原图？", listOf(
+            Action("取消") { managePhoto(saved, meta) },
+            Action("确认放弃") {
+                persist(saved.copy(photos = saved.photos - id, sending = saved.sending - id, rejected = saved.rejected - id)) {
+                    relay.stop(id)
+                    disk.execute { store.photo(meta).delete() }
+                    if (retake) capture(checkNotNull(job)) else render()
+                }
+            }
+        )) { render() }
     }
 }

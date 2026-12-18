@@ -2,36 +2,27 @@ package com.inspection.demo.phone
 
 import android.content.Context
 import androidx.room.withTransaction
-import java.io.File
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
-import com.inspection.demo.protocol.InspectionReport
-import com.inspection.demo.protocol.InspectionReportBuilder
-import com.inspection.demo.protocol.InspectionReportCodec
-import com.inspection.demo.protocol.InspectionSyncEntry
-import com.inspection.demo.protocol.PhotoUploadPayload
-import com.inspection.demo.protocol.ProtocolCommandIds
-import com.inspection.demo.protocol.ProtocolCodec
-import com.inspection.demo.protocol.ProtocolEnvelope
-import com.inspection.demo.protocol.StepCompletePayload
-import com.inspection.demo.protocol.StepDraftPayload
-import com.inspection.demo.protocol.TaskDispatchPayload
-import com.inspection.demo.protocol.TaskGuard
+import com.inspection.demo.protocol.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-/**
- * Durable offline snapshot for the first phone slice.
- *
- * A single Room row is committed for each mutation; this avoids partially
- * updated task, photo and completion fields when Android kills the process.
- * The previous SharedPreferences formats are read once and migrated so an
- * update does not discard an in-progress field inspection.
- */
-class PhoneTaskStore(context: Context, private val database: InspectionDatabase = InspectionDatabase.get(context)) {
+/** The SDK and Activity can own different instances. All read/decide/write sequences use Room transactions. */
+class PhoneTaskStore(context: Context, private val db: InspectionDatabase = InspectionDatabase.get(context)) {
     data class CompletionResult(
         val accepted: Boolean,
         val reason: String? = null,
+        val terminal: Boolean = false,
+        val readOnly: Boolean = false,
+        val existing: Boolean = false,
+        val retryable: Boolean = false,
     )
 
     data class State(
@@ -42,19 +33,21 @@ class PhoneTaskStore(context: Context, private val database: InspectionDatabase 
         val photoMetadata: Map<String, PhotoUploadPayload>,
         val completions: Map<String, StepCompletePayload>,
         val drafts: Map<String, StepDraftPayload>,
+        val delivery: String,
     )
 
     data class HistoryRecord(
         val taskId: String,
         val status: String,
+        val completedStepCount: Int,
+        val totalStepCount: Int,
+        val name: String,
         val startedAtEpochMs: Long,
         val updatedAtEpochMs: Long,
         val completedAtEpochMs: Long?,
-        val completedStepCount: Int,
-        val totalStepCount: Int,
     )
 
-    private data class PersistedSnapshot(
+    private data class Snapshot(
         val envelope: ProtocolEnvelope,
         val createdAtEpochMs: Long = 0L,
         val completedStepIds: Set<String> = emptySet(),
@@ -62,325 +55,324 @@ class PhoneTaskStore(context: Context, private val database: InspectionDatabase 
         val photoMetadata: Map<String, PhotoUploadPayload> = emptyMap(),
         val completions: Map<String, StepCompletePayload> = emptyMap(),
         val drafts: Map<String, StepDraftPayload> = emptyMap(),
-    )
+        val delivery: String? = null,
+        val lastDraftAt: Long = 0L,
+    ) {
+        val id get() = checkNotNull(envelope.taskId)
+        val task get() = ProtocolCodec.payload(envelope, TaskDispatchPayload::class.java) as TaskDispatchPayload
+        fun state() = State(id, task, completedStepIds, photoIds, photoMetadata, completions, drafts, delivery ?: "pending")
+        fun report(time: Long) = InspectionReportBuilder.build(id, task, completions, photoMetadata, iso(time))
+    }
 
-    private val appContext = context.applicationContext
-    private val preferences = appContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-    private val dao = database.taskSnapshotDao()
-    private val historyDao = database.taskHistoryDao()
+    private val prefs = context.applicationContext.getSharedPreferences("phone_inspection_task", Context.MODE_PRIVATE)
+    private val active = db.taskSnapshotDao()
+    private val history = db.taskHistoryDao()
+    private val queue = db.syncQueueDao()
     private val gson = Gson()
-    private val lock = Any()
+    private val photos = File(context.filesDir, "photos")
 
-    fun saveDispatch(taskId: String, payload: TaskDispatchPayload): CompletionResult {
-        synchronized(lock) {
-            if (taskId.isBlank()) return CompletionResult(false, "任务编号不能为空")
-            val dispatchErrors = TaskGuard.validateDispatch(payload)
-            if (dispatchErrors.isNotEmpty()) return CompletionResult(false, dispatchErrors.joinToString("；"))
-            val existing = loadSnapshotLocked()
-            if (existing?.envelope?.taskId == taskId) {
-                val existingTask = decodeTask(existing.envelope)
-                    ?: return CompletionResult(false, "当前任务记录损坏，不能确认重复下发")
-                return if (existingTask == payload) {
-                    CompletionResult(true)
+    fun evidence(taskId: String, metadata: PhotoUploadPayload): File =
+        localPhoto(photos, taskId, metadata.photoId, metadata.sha256.orEmpty(), metadata.mimeType)
+
+    private fun Snapshot.verifyPhotos(ids: Collection<String>) = ids.forEach { key ->
+        val photo = photoMetadata.getValue(key)
+        EvidenceArchive.verify(evidence(id, photo), photo)
+    }
+
+    private fun Snapshot.checked(expectedId: String): Snapshot {
+        check(expectedId == id && TaskGuard.validateDispatchEnvelope(envelope).isEmpty())
+        val task = task
+        val ids = task.steps.map { it.id }
+        check(ids.size >= 3 && ids.distinct().size == ids.size)
+        check(task.steps.first().type == "asset_check" && task.steps.last().type == "review_submit")
+        check(task.steps.drop(1).dropLast(1).all { it.type == "photo_check" })
+        check(completedStepIds.toList() == ids.take(completedStepIds.size))
+        check(completions.keys == completedStepIds)
+        completions.forEach { (id, step) ->
+            check(step.expectedStepId == id && step.revision == ids.indexOf(id) + 1)
+            check(StepValidator.validateReadingKeys(task.steps[step.revision - 1], step.readings).isEmpty())
+            check(step.photoIds.distinct().size == step.photoIds.size)
+            check(step.photoIds.all { photoMetadata[it]?.stepId == id })
+        }
+        check(photoIds == photoMetadata.keys)
+        photoMetadata.forEach { (key, photo) ->
+            check(photo.photoId == key && ids.indexOf(photo.stepId) in 0..completedStepIds.size)
+        }
+        check(drafts.all { (key, draft) ->
+            key == ids.getOrNull(completedStepIds.size) && draft.expectedStepId == key &&
+                TaskGuard.validateStepDraft(task, draft, completedStepIds).isEmpty() &&
+                draft.photoIds.all { photoMetadata[it]?.stepId == key }
+        })
+        check(delivery == null || delivery in setOf("pending", "accepted", "rejected"))
+        return this
+    }
+
+    private fun parse(raw: String, expected: String? = null): Snapshot {
+        val json = JsonParser.parseString(raw).asJsonObject
+        for (name in listOf("completedStepIds", "photoIds", "photoMetadata", "completions")) {
+            check(json.has(name) && !json[name].isJsonNull)
+        }
+        val completed = json.getAsJsonArray("completedStepIds")
+        check(completed.size() == completed.distinct().size)
+        if (!json.has("drafts")) json.add("drafts", com.google.gson.JsonObject())
+        val snapshot = gson.fromJson(json, Snapshot::class.java)
+        return snapshot.checked(expected ?: snapshot.id)
+    }
+
+    private fun legacy(): Snapshot? {
+        prefs.getString("state", null)?.let { return parse(it) }
+        val envelope = prefs.getString("envelope", null) ?: run {
+            check(prefs.all.isEmpty())
+            return null
+        }
+        fun <T> read(key: String, empty: String, type: TypeToken<T>): T =
+            checkNotNull(gson.fromJson<T>(prefs.getString(key, empty), type.type))
+        val ids = object : TypeToken<Set<String>>() {}
+        val old = Snapshot(
+            ProtocolCodec.decode(envelope),
+            completedStepIds = read("completed_step_ids", "[]", ids),
+            photoIds = read("photo_ids", "[]", ids),
+            photoMetadata = read("photo_metadata", "{}", object : TypeToken<Map<String, PhotoUploadPayload>>() {}),
+            completions = read("completions", "{}", object : TypeToken<Map<String, StepCompletePayload>>() {}),
+        )
+        return old.checked(old.id)
+    }
+
+    private suspend fun <T> transaction(block: suspend (Snapshot?) -> T): T = withContext(Dispatchers.IO) {
+        var migrated = false
+        val result = db.withTransaction {
+            val current = active.loadActive()
+            val snapshot = if (current != null) {
+                val saved = parse(current.stateJson, current.taskId)
+                val prior = history.find(current.taskId)
+                if (prior == null) {
+                    // v1/v2 did not have a history table. Backfill before another task replaces this one.
+                    persist(saved, current.updatedAt, migrating = true)
                 } else {
-                    CompletionResult(false, "同一任务编号对应的任务内容不一致")
+                    check(prior.stateJson == current.stateJson)
+                    if (prior.status == "completed" && queue.find(saved.id) == null) {
+                        // An older build could die between committing the last step and queuing the report.
+                        val completedAt = checkNotNull(prior.completedAtEpochMs)
+                        check(saved.completedStepIds.size == saved.task.steps.size)
+                        enqueueReport(saved, completedAt, migrating = true)
+                    }
                 }
+                saved
+            } else legacy()?.also {
+                check(history.find(it.id) == null)
+                it.verifyPhotos(it.photoIds)
+                persist(it, migrating = true)
+                migrated = true
             }
-            if (existing != null) {
-                val existingTask = decodeTask(existing.envelope)
-                    ?: return CompletionResult(false, "当前任务记录损坏，不能覆盖")
-                TaskGuard.activeDispatchRejection(
-                    existingTaskId = existing.envelope.taskId,
-                    existingStepIds = existingTask.steps.map { it.id },
-                    completedStepIds = existing.completedStepIds.orEmpty(),
-                    incomingTaskId = taskId,
-                )?.let { return CompletionResult(false, it) }
-            }
-            val envelope = ProtocolEnvelope(
-                type = "task.dispatch",
-                commandId = ProtocolCommandIds.dispatch(taskId),
-                taskId = taskId,
-                sentAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()),
-                payload = ProtocolCodec.json(payload),
-            )
-            return if (persistLocked(PersistedSnapshot(envelope, createdAtEpochMs = System.currentTimeMillis()))) {
-                CompletionResult(true)
-            } else {
-                CompletionResult(false, "手机本地保存失败")
-            }
+            block(snapshot)
         }
+        if (migrated) prefs.edit().clear().commit()
+        result
     }
 
-    fun markStepComplete(taskId: String, completion: StepCompletePayload): CompletionResult {
-        synchronized(lock) {
-            val active = loadSnapshotLocked()
-            val archived = active?.envelope?.taskId != taskId
-            val snapshot = (if (archived) loadHistorySnapshotLocked(taskId) else active)
-                ?: return CompletionResult(false, "任务不存在或已切换")
-            val task = decodeTask(snapshot.envelope) ?: return CompletionResult(false, "任务记录损坏")
-            // A new assignment may have replaced the active slot before the
-            // glasses received the previous task's final ACK. Only replay the
-            // exact committed completion; never advance an archived task or
-            // mutate the new active assignment.
-            if (archived && (
-                task.steps.isEmpty() || task.steps.any { it.id !in snapshot.completedStepIds } ||
-                    snapshot.completions[completion.expectedStepId] != completion
-                )) {
-                return CompletionResult(false, "历史任务仅接受已保存步骤的原样重试")
-            }
-            val errors = TaskGuard.validateStepCompletion(
-                task = task,
-                completion = completion,
-                completedStepIds = snapshot.completedStepIds,
-                availablePhotos = snapshot.photoMetadata,
-                existingCompletion = snapshot.completions[completion.expectedStepId],
-            )
-            if (errors.isNotEmpty()) return CompletionResult(false, errors.joinToString("；"))
-            if (completion.expectedStepId in snapshot.completedStepIds) {
-                // Repair completed snapshots from versions that queued their
-                // reports separately, without changing the original history.
-                val saved = runCatching {
-                    val report = completedReport(snapshot, task, System.currentTimeMillis())
-                    if (report != null) runBlocking(Dispatchers.IO) { database.syncQueueDao().insertIfAbsent(report) }
-                }.isSuccess
-                return if (saved) CompletionResult(true) else CompletionResult(false, "手机报告保存失败")
-            }
-
-            val updated = snapshot.copy(
-                completedStepIds = snapshot.completedStepIds + completion.expectedStepId,
-                photoIds = snapshot.photoIds + completion.photoIds,
-                completions = snapshot.completions + (completion.expectedStepId to completion),
-                drafts = snapshot.drafts.orEmpty() - completion.expectedStepId,
-            )
-            return if (persistLocked(updated)) CompletionResult(true) else CompletionResult(false, "手机本地保存失败")
-        }
+    private suspend fun mutate(block: suspend (Snapshot?) -> CompletionResult) = try {
+        transaction(block)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        CompletionResult(false, "手机记录或证据异常，或存储不足。已保留原记录，请检查后重试", retryable = true)
     }
 
-    /** Save partial values without advancing the task or requiring all evidence. */
-    fun markStepDraft(taskId: String, draft: StepDraftPayload): CompletionResult {
-        synchronized(lock) {
-            val snapshot = loadSnapshotLocked()
-            if (snapshot?.envelope?.taskId != taskId) return CompletionResult(false, "任务不存在或已切换")
-            val task = decodeTask(snapshot.envelope) ?: return CompletionResult(false, "任务记录损坏")
-            val draftErrors = TaskGuard.validateStepDraft(task, draft, snapshot.completedStepIds)
-            if (draftErrors.isNotEmpty()) {
-                return CompletionResult(false, draftErrors.joinToString("；"))
-            }
-            // A late draft for an already completed step cannot mutate the
-            // committed record; treating it as accepted makes retries safe.
-            if (draft.expectedStepId in snapshot.completedStepIds) return CompletionResult(true)
-            val updated = snapshot.copy(drafts = snapshot.drafts.orEmpty() + (draft.expectedStepId to draft))
-            return if (persistLocked(updated)) CompletionResult(true) else CompletionResult(false, "手机本地保存失败")
-        }
-    }
-
-    fun markPhoto(taskId: String, photoId: String, metadata: PhotoUploadPayload? = null): Boolean {
-        synchronized(lock) {
-            val snapshot = loadSnapshotLocked()
-            if (snapshot?.envelope?.taskId != taskId) return false
-            val task = decodeTask(snapshot.envelope) ?: return false
-            val existingMetadata = snapshot.photoMetadata[photoId]
-            if (metadata != null) {
-                if (metadata.photoId != photoId) return false
-                if (TaskGuard.validatePhotoMetadata(task, metadata, snapshot.completedStepIds, snapshot.photoMetadata).isNotEmpty()) return false
-            } else if (existingMetadata == null) {
-                return false
-            }
-            val updatedMetadata = if (metadata == null) snapshot.photoMetadata else snapshot.photoMetadata + (photoId to metadata)
-            return persistLocked(
-                snapshot.copy(
-                    photoIds = snapshot.photoIds + photoId,
-                    photoMetadata = updatedMetadata,
-                ),
-            )
-        }
-    }
-
-    fun load(taskId: String? = null): State? {
-        val snapshot = synchronized(lock) {
-            val active = loadSnapshotLocked()
-            if (taskId == null || active?.envelope?.taskId == taskId) active else loadHistorySnapshotLocked(taskId)
-        } ?: return null
-        val payload = decodeTask(snapshot.envelope) ?: return null
-        return State(
-            taskId = snapshot.envelope.taskId.orEmpty(),
-            payload = payload,
-            completedStepIds = snapshot.completedStepIds,
-            photoIds = snapshot.photoIds,
-            photoMetadata = snapshot.photoMetadata,
-            completions = snapshot.completions,
-            drafts = snapshot.drafts.orEmpty(),
-        )
-    }
-
-    fun buildReport(generatedAt: String): InspectionReport? {
-        val state = load() ?: return null
-        return InspectionReportBuilder.build(
-            taskId = state.taskId,
-            task = state.payload,
-            completions = state.completions,
-            photoMetadata = state.photoMetadata,
-            generatedAt = generatedAt,
-        )
-    }
-
-    fun loadHistory(): List<HistoryRecord> = synchronized(lock) {
-        // Also trigger one-way migration when the user opens history before
-        // the first new task mutation after upgrading the app.
-        loadSnapshotLocked()
-        runBlocking(Dispatchers.IO) {
-            historyDao.loadAll().map { entry ->
-                val snapshot = runCatching { gson.fromJson(entry.stateJson, PersistedSnapshot::class.java) }.getOrNull()
-                val task = snapshot?.let { decodeTask(it.envelope) }
-                HistoryRecord(
-                    taskId = entry.taskId,
-                    status = entry.status,
-                    startedAtEpochMs = entry.startedAtEpochMs,
-                    updatedAtEpochMs = entry.updatedAtEpochMs,
-                    completedAtEpochMs = entry.completedAtEpochMs,
-                    completedStepCount = snapshot?.completedStepIds?.size ?: 0,
-                    totalStepCount = task?.steps?.size ?: 0,
-                )
-            }
-        }
-    }
-
-    fun exportReport(directory: File, generatedAt: String): File? {
-        val report = buildReport(generatedAt) ?: return null
-        return runCatching {
-            directory.mkdirs()
-            val safeTaskId = report.taskId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            File(directory, "$safeTaskId.json").apply {
-                writeText(InspectionReportCodec.encode(report), Charsets.UTF_8)
-            }
-        }.getOrNull()
-    }
-
-    fun clear() {
-        synchronized(lock) {
-            runBlocking(Dispatchers.IO) { dao.clearActive() }
-            // Remove legacy keys after Room has committed. If the process dies
-            // before this point, the next read can safely retry migration.
-            preferences.edit().clear().commit()
-        }
-    }
-
-    private fun decodeTask(envelope: ProtocolEnvelope): TaskDispatchPayload? =
-        runCatching { ProtocolCodec.payload(envelope, TaskDispatchPayload::class.java) as TaskDispatchPayload }.getOrNull()
-
-    private fun loadHistorySnapshotLocked(taskId: String): PersistedSnapshot? {
-        val saved = runBlocking(Dispatchers.IO) { historyDao.load(taskId) } ?: return null
-        return runCatching { gson.fromJson(saved.stateJson, PersistedSnapshot::class.java) }.getOrNull()
-            ?.takeIf { it.envelope.taskId == taskId }
-    }
-
-    private fun loadSnapshotLocked(): PersistedSnapshot? {
-        val roomSnapshot = runBlocking(Dispatchers.IO) { dao.loadActive() }
-        if (roomSnapshot != null) {
-            runCatching { gson.fromJson(roomSnapshot.stateJson, PersistedSnapshot::class.java) }.getOrNull()?.let { return it }
-        }
-        val migrated = loadLegacySnapshot()
-        if (migrated != null) {
-            // Migration is performed synchronously before the caller can ACK a
-            // message, so the old snapshot cannot be lost on process death.
-            if (persistLocked(migrated)) {
-                preferences.edit().clear().commit()
-            }
-        }
-        return migrated
-    }
-
-    private fun loadLegacySnapshot(): PersistedSnapshot? {
-        // Version introduced during the initial Android slice: one JSON
-        // document in SharedPreferences. Migrate it before checking the older
-        // five-key representation.
-        preferences.getString(KEY_STATE, null)?.takeIf { it.isNotBlank() }?.let { raw ->
-            runCatching { gson.fromJson(raw, PersistedSnapshot::class.java) }.getOrNull()?.let { return it }
-        }
-        val raw = preferences.getString(KEY_ENVELOPE, null) ?: return null
-        val envelope = runCatching { ProtocolCodec.decode(raw) }.getOrNull() ?: return null
-        return PersistedSnapshot(
-            envelope = envelope,
-            completedStepIds = readStringSet(KEY_COMPLETED),
-            photoIds = readStringSet(KEY_PHOTOS),
-            photoMetadata = readMap(KEY_PHOTO_METADATA),
-            completions = readMap(KEY_COMPLETIONS),
-        )
-    }
-
-    // Snapshot writes are intentionally synchronous: the caller must not send
-    // an ACK before task/photo state is durable across process death.
-    private fun persistLocked(snapshot: PersistedSnapshot): Boolean {
-        val taskId = snapshot.envelope.taskId ?: return false
-        return runCatching {
-            val now = System.currentTimeMillis()
-            val normalized = if (snapshot.createdAtEpochMs > 0L) snapshot else snapshot.copy(createdAtEpochMs = now)
-            val task = decodeTask(normalized.envelope)
-            val completed = normalized.completedStepIds.size
-            val total = task?.steps?.size ?: 0
-            val isComplete = total > 0 && completed >= total
-            val history = TaskHistoryEntity(
-                taskId = taskId,
-                stateJson = gson.toJson(normalized),
-                status = if (isComplete) "completed" else "in_progress",
-                startedAtEpochMs = normalized.createdAtEpochMs,
-                updatedAtEpochMs = now,
-                completedAtEpochMs = if (isComplete) now else null,
-            )
-            val report = task?.let { completedReport(normalized, it, now) }
-            runBlocking(Dispatchers.IO) {
-                database.withTransaction {
-                    dao.saveActive(TaskSnapshotEntity(taskId = taskId, stateJson = gson.toJson(normalized), updatedAt = now))
-                    historyDao.upsert(history)
-                    // Commit final state and report before either completion
-                    // message can be sent, including across process death.
-                    if (report != null) database.syncQueueDao().insertIfAbsent(report)
-                }
-            }
-            true
-        }.getOrDefault(false)
-    }
-
-    private fun completedReport(snapshot: PersistedSnapshot, task: TaskDispatchPayload, now: Long): SyncQueueEntity? {
-        if (task.steps.isEmpty() || !task.steps.all { it.id in snapshot.completedStepIds }) return null
-        val report = InspectionReportBuilder.build(
-            taskId = snapshot.envelope.taskId.orEmpty(),
-            task = task,
-            completions = snapshot.completions,
-            photoMetadata = snapshot.photoMetadata,
-            generatedAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date(now)),
-        )
-        check(report.status == "completed") { "已完成任务缺少步骤记录" }
-        return SyncQueueEntity.fromProtocol(InspectionSyncEntry(
-            reportId = report.taskId,
-            taskId = report.taskId,
-            reportJson = InspectionReportCodec.encode(report),
-            enqueuedAtEpochMs = now,
+    private suspend fun persist(value: Snapshot, now: Long = System.currentTimeMillis(), migrating: Boolean = false) {
+        val snapshot = if (value.createdAtEpochMs > 0L) value else value.copy(createdAtEpochMs = now)
+        snapshot.checked(snapshot.id)
+        val done = snapshot.completedStepIds.size == snapshot.task.steps.size
+        val raw = gson.toJson(snapshot)
+        // Prevent a large JSON row from becoming unreadable in Android's CursorWindow.
+        check(raw.toByteArray().size < MAX_ROW_BYTES)
+        check(history.find(snapshot.id)?.completedAtEpochMs == null)
+        active.saveActive(TaskSnapshotEntity(taskId = snapshot.id, stateJson = raw, updatedAt = now))
+        history.upsert(TaskHistoryEntity(
+            snapshot.id, raw, if (done) "completed" else "in_progress",
+            snapshot.createdAtEpochMs, now, now.takeIf { done },
         ))
+        if (done) enqueueReport(snapshot, now, migrating)
     }
 
-    private inline fun <reified T> readMap(key: String): Map<String, T> {
-        val type = object : TypeToken<Map<String, T>>() {}.type
-        return runCatching {
-            gson.fromJson<Map<String, T>>(preferences.getString(key, "{}"), type) ?: emptyMap()
-        }.getOrDefault(emptyMap())
+    private suspend fun enqueueReport(snapshot: Snapshot, now: Long, migrating: Boolean) {
+        snapshot.verifyPhotos(snapshot.completions.values.flatMap { it.photoIds })
+        val report = InspectionReportCodec.encode(snapshot.report(now))
+        check(report.toByteArray().size < MAX_ROW_BYTES)
+        val row = InspectionSyncEntry(snapshot.id, snapshot.id, report, now)
+        check(queue.insert(SyncQueueEntity.fromProtocol(row)) != -1L || migrating)
     }
 
-    private fun readStringSet(key: String): Set<String> {
-        val type = object : TypeToken<Set<String>>() {}.type
-        return runCatching {
-            gson.fromJson<Set<String>>(preferences.getString(key, "[]"), type) ?: emptySet()
-        }.getOrDefault(emptySet())
+    suspend fun saveDispatch(taskId: String, payload: TaskDispatchPayload) = mutate { current ->
+        val envelope = ProtocolEnvelope(
+            type = "task.dispatch", commandId = ProtocolCommandIds.dispatch(taskId), taskId = taskId,
+            sentAt = iso(System.currentTimeMillis()), payload = ProtocolCodec.json(payload),
+        )
+        val errors = TaskGuard.validateDispatchEnvelope(envelope) + TaskGuard.validateDispatch(payload)
+        if (errors.isNotEmpty()) return@mutate CompletionResult(false, errors.joinToString("；"))
+        val known = history.find(taskId)
+        if (known != null) {
+            val original = parse(known.stateJson, taskId)
+            if (original.task != payload) return@mutate CompletionResult(false, "同一任务编号对应的内容不一致")
+            check(current?.id == taskId || known.status == "completed")
+            return@mutate CompletionResult(true, readOnly = known.status == "completed", existing = true)
+        }
+        if (queue.find(taskId) != null) return@mutate CompletionResult(false, "已有同编号报告，无法重新派单")
+        if (current != null && current.completedStepIds.size != current.task.steps.size)
+            return@mutate CompletionResult(false, "已有未完成任务，请先恢复当前任务")
+        persist(Snapshot(envelope))
+        CompletionResult(true)
+    }
+
+    suspend fun markDelivery(taskId: String, delivery: String) = mutate { current ->
+        if (current?.id != taskId || current.completedStepIds.isNotEmpty()) return@mutate CompletionResult(false)
+        if (current.delivery != delivery) persist(current.copy(delivery = delivery))
+        CompletionResult(true)
+    }
+
+    suspend fun markStepComplete(taskId: String, completion: StepCompletePayload) = mutate { current ->
+        val snapshot = if (current?.id == taskId) current else {
+            val record = history.find(taskId)?.takeIf { it.status == "completed" }
+                ?: return@mutate CompletionResult(false, "任务不存在或已切换")
+            parse(record.stateJson, taskId).also { archived ->
+                check(archived.completedStepIds.size == archived.task.steps.size)
+                if (archived.completions[completion.expectedStepId] == completion && queue.find(taskId) == null) {
+                    enqueueReport(archived, checkNotNull(record.completedAtEpochMs), migrating = true)
+                }
+            }
+        }
+        val id = completion.expectedStepId
+        val previous = snapshot.completions[id]
+        if (previous != null) {
+            if (previous != completion) return@mutate CompletionResult(false, "重复提交内容不一致")
+            val terminal = id == snapshot.task.steps.last().id
+            snapshot.verifyPhotos(if (terminal) snapshot.completions.values.flatMap { it.photoIds } else completion.photoIds)
+            return@mutate CompletionResult(true, terminal = terminal)
+        }
+        check(snapshot == current)
+        val errors = TaskGuard.validateStepCompletion(snapshot.task, completion, snapshot.completedStepIds, snapshot.photoMetadata)
+        if (errors.isNotEmpty()) return@mutate CompletionResult(false, errors.joinToString("；"))
+        snapshot.verifyPhotos(completion.photoIds)
+        persist(snapshot.copy(
+            completedStepIds = snapshot.completedStepIds + id,
+            completions = snapshot.completions + (id to completion),
+            drafts = snapshot.drafts - id,
+            lastDraftAt = 0L,
+            delivery = "accepted",
+        ))
+        CompletionResult(true, terminal = id == snapshot.task.steps.last().id)
+    }
+
+    suspend fun markStepDraft(taskId: String, draft: StepDraftPayload, issuedAt: Long = 0L) = mutate { current ->
+        if (current?.id != taskId) return@mutate CompletionResult(false, "任务不存在或已切换")
+        val errors = TaskGuard.validateStepDraft(current.task, draft, current.completedStepIds)
+        if (errors.isNotEmpty()) return@mutate CompletionResult(false, errors.joinToString("；"))
+        if (draft.expectedStepId in current.completedStepIds) return@mutate CompletionResult(true)
+        if (draft.photoIds.any { current.photoMetadata[it]?.stepId != draft.expectedStepId })
+            return@mutate CompletionResult(false, "草稿照片与当前步骤不一致")
+        if (issuedAt < current.lastDraftAt) return@mutate CompletionResult(true)
+        persist(current.copy(drafts = current.drafts + (draft.expectedStepId to draft), lastDraftAt = issuedAt))
+        CompletionResult(true)
+    }
+
+    /** Check bytes before publication. Never overwrite or unlink a committed evidence file. */
+    suspend fun receivePhoto(taskId: String, photo: PhotoUploadPayload, staged: File?) = mutate { current ->
+        val snapshot = current?.takeIf { it.id == taskId }
+            ?: history.find(taskId)?.let { parse(it.stateJson, taskId) }
+            ?: return@mutate CompletionResult(false, "任务不存在")
+        val errors = TaskGuard.validatePhotoMetadata(snapshot.task, photo, snapshot.completedStepIds, snapshot.photoMetadata)
+        if (errors.isNotEmpty()) return@mutate CompletionResult(false, errors.joinToString("；"))
+        val known = snapshot.photoMetadata[photo.photoId]
+        if (known != null) {
+            snapshot.verifyPhotos(listOf(photo.photoId))
+            return@mutate CompletionResult(true)
+        }
+        if (snapshot != current || snapshot.task.steps.getOrNull(snapshot.completedStepIds.size)?.id != photo.stepId)
+            return@mutate CompletionResult(false, "照片不属于当前步骤")
+        if (staged == null) return@mutate CompletionResult(false, "等待照片", retryable = true)
+        try {
+            EvidenceArchive.verify(staged, photo)
+        } catch (_: IllegalArgumentException) {
+            return@mutate CompletionResult(false, "照片损坏或尺寸异常，请重拍")
+        }
+        check(photos.isDirectory || photos.mkdirs())
+        val target = localPhoto(photos, taskId, photo.photoId, photo.sha256.orEmpty(), photo.mimeType, legacy = false)
+        if (!target.exists()) check(staged.renameTo(target))
+        EvidenceArchive.verify(target, photo)
+        persist(snapshot.copy(
+            photoIds = snapshot.photoIds + photo.photoId,
+            photoMetadata = snapshot.photoMetadata + (photo.photoId to photo),
+        ))
+        CompletionResult(true)
+    }
+
+    internal suspend fun photoBinding(): Pair<String, String>? = transaction { row ->
+        row?.task?.steps?.getOrNull(row.completedStepIds.size)?.let { row.id to it.id }
+    }
+
+    suspend fun load(taskId: String? = null): State? = transaction { active ->
+        val row = if (taskId == null || taskId == active?.id) active
+            else history.find(taskId)?.let { parse(it.stateJson, taskId) }
+        row?.apply { verifyPhotos(photoIds) }?.state()
+    }
+
+    suspend fun loadHistory(): List<HistoryRecord> = transaction {
+        history.loadAll().map { row ->
+            fun record(status: String, count: Int, total: Int, name: String) =
+                HistoryRecord(row.taskId, status, count, total, name,
+                    row.startedAtEpochMs, row.updatedAtEpochMs, row.completedAtEpochMs)
+            runCatching {
+                val snapshot = parse(row.stateJson, row.taskId)
+                record(row.status, snapshot.completedStepIds.size, snapshot.task.steps.size, snapshot.task.asset.name)
+            }.getOrElse { record("damaged", 0, 0, "记录损坏，已保留") }
+        }
+    }
+
+    suspend fun report(taskId: String): InspectionReport? = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            val row = history.find(taskId) ?: return@withTransaction null
+            val snapshot = parse(row.stateJson, row.taskId)
+            val queued = queue.find(taskId)
+            if (queued != null && row.status == "completed") {
+                val json = JsonParser.parseString(queued.reportJson).asJsonObject
+                val frozen = gson.fromJson(json, InspectionReport::class.java)
+                check(frozen.taskId == taskId && frozen.steps.map { it.step } == snapshot.task.steps)
+                check(frozen.steps.all { it.completion == snapshot.completions[it.step.id] })
+                val rebuilt = snapshot.report(checkNotNull(row.completedAtEpochMs)).copy(generatedAt = frozen.generatedAt)
+                if (json.has("mode")) check(frozen == rebuilt)
+                return@withTransaction rebuilt
+            }
+            snapshot.report(row.completedAtEpochMs ?: System.currentTimeMillis())
+        }
     }
 
     private companion object {
-        const val PREFERENCES = "phone_inspection_task"
-        const val KEY_STATE = "state"
-        // Legacy keys retained solely for one-way migration.
-        const val KEY_ENVELOPE = "envelope"
-        const val KEY_COMPLETED = "completed_step_ids"
-        const val KEY_PHOTOS = "photo_ids"
-        const val KEY_PHOTO_METADATA = "photo_metadata"
-        const val KEY_COMPLETIONS = "completions"
+        const val MAX_ROW_BYTES = 1_900_000
+        fun iso(ms: Long) = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).format(Date(ms))
     }
 }
+
+/** Verify both old task.ack and current task.resume handshakes against the requested durable report. */
+internal suspend fun TaskCompletionRecovery.terminalFor(envelope: ProtocolEnvelope, store: PhoneTaskStore): String? =
+    withContext(Dispatchers.IO) {
+        val id = envelope.taskId?.takeIf { it.isNotBlank() } ?: return@withContext null
+        if (envelope.version != 1 || envelope.type !in setOf("task.ack", "task.resume")) return@withContext null
+        val ack = runCatching { ProtocolCodec.payload(envelope, TaskAckPayload::class.java) as TaskAckPayload }
+            .getOrNull() ?: return@withContext null
+        if (!ack.accepted) return@withContext null
+        if (envelope.type == "task.resume" && envelope.commandId != ProtocolCommandIds.taskResume(id)) return@withContext null
+        val report = store.report(id) ?: return@withContext null
+        if (report.taskId != id || report.status != "completed" || report.completedStepCount != report.totalStepCount ||
+            report.steps.size != report.totalStepCount || report.steps.lastOrNull()?.step?.type != "review_submit") return@withContext null
+        report.steps.forEachIndexed { index, row ->
+            val completion = row.completion ?: return@withContext null
+            if (completion.expectedStepId != row.step.id || completion.revision != index + 1 ||
+                completion.photoIds != row.photos.map { it.photoId }) return@withContext null
+            row.photos.forEach { EvidenceArchive.verify(store.evidence(id, it), it) }
+        }
+        if (envelope.type == "task.resume") return@withContext id
+        val snapshot = TaskCompletionRecovery.Snapshot(id, report.steps.map { it.step.id },
+            report.steps.mapNotNull { it.completion?.expectedStepId }.toSet())
+        var reply: String? = null
+        onTaskAcknowledged(envelope, { snapshot }) { reply = it }
+        reply
+    }

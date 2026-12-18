@@ -9,7 +9,6 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
-import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.inspection.demo.protocol.InspectionSyncEntry
@@ -52,11 +51,11 @@ data class TaskHistoryEntity(
 
 @Dao
 interface TaskHistoryDao {
+    @Query("SELECT * FROM inspection_task_history WHERE taskId = :taskId LIMIT 1")
+    suspend fun find(taskId: String): TaskHistoryEntity?
+
     @Query("SELECT * FROM inspection_task_history ORDER BY updatedAtEpochMs DESC")
     suspend fun loadAll(): List<TaskHistoryEntity>
-
-    @Query("SELECT * FROM inspection_task_history WHERE taskId = :taskId LIMIT 1")
-    suspend fun load(taskId: String): TaskHistoryEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entry: TaskHistoryEntity)
@@ -93,21 +92,15 @@ interface SyncQueueDao {
     @Query("SELECT * FROM inspection_sync_queue ORDER BY enqueuedAtEpochMs ASC")
     suspend fun loadAll(): List<SyncQueueEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertAll(entries: List<SyncQueueEntity>)
+    @Query("SELECT * FROM inspection_sync_queue WHERE reportId = :reportId LIMIT 1")
+    suspend fun find(reportId: String): SyncQueueEntity?
 
-    /** A repeated completion must never reset an uploaded report to pending. */
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertIfAbsent(entry: SyncQueueEntity)
+    suspend fun insert(entry: SyncQueueEntity): Long
 
-    @Query("DELETE FROM inspection_sync_queue")
-    suspend fun clearAll()
+    @androidx.room.Update
+    suspend fun update(entries: List<SyncQueueEntity>): Int
 
-    @Transaction
-    suspend fun replaceAll(entries: List<SyncQueueEntity>) {
-        clearAll()
-        if (entries.isNotEmpty()) insertAll(entries)
-    }
 }
 
 @Database(entities = [TaskSnapshotEntity::class, TaskHistoryEntity::class, SyncQueueEntity::class], version = 3, exportSchema = false)

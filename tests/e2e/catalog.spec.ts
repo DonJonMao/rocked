@@ -162,3 +162,31 @@ test('关机、待机、不涉及可留原因完成；模板选择与编辑保�
   await expect(page.getByTestId('inspection-report')).toContainText('冷机现场巡检');
   await expect(page.getByTestId('inspection-report')).toContainText('不涉及');
 });
+
+test('切换结果清除隐藏故障时间，下一派单模板不覆盖已完成的步骤快照', async ({ page }) => {
+  const template = templates.find(t => t.id === 'chiller')!;
+  await choose(page, template);
+  await start(page);
+  const current = page.getByTestId('current-step');
+  const faultTime = current.getByLabel('故障发现时间（选填）', { exact: true });
+  await current.getByRole('radio', { name: '异常', exact: true }).check();
+  await faultTime.fill('03:12');
+  await current.getByRole('radio', { name: '正常', exact: true }).check();
+  await expect(faultTime).toHaveCount(0);
+  await page.getByRole('button', { name: '暂停巡检', exact: true }).click();
+  await expect(page.getByRole('button', { name: '继续巡检', exact: true })).toBeVisible();
+  await page.reload();
+  await page.getByRole('button', { name: '继续巡检', exact: true }).click();
+  await current.getByRole('radio', { name: '异常', exact: true }).check();
+  await expect(faultTime).toHaveValue('');
+  for (const step of template.steps.slice(1, -1)) {
+    await fill(page, step);
+    await page.getByRole('button', { name: '完成本步', exact: true }).click();
+  }
+  await finish(page);
+  await expect(page.getByTestId('inspection-report')).not.toContainText('故障发现时间');
+  await page.getByRole('button', { name: '返回工作台', exact: true }).click();
+  await page.getByLabel('巡检模板', { exact: true }).selectOption('diesel');
+  await expect(page.locator('.step-list')).toContainText(template.steps[1].title);
+  await expect(page.getByLabel('值班工程师', { exact: true })).toHaveValue('');
+});

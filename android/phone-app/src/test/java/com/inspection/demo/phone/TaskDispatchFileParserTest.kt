@@ -88,4 +88,11 @@ class TaskDispatchFileParserTest {
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("2 MB"))
     }
+
+    @Test
+    fun streamImportRejectsMalformedUtf8AndExcessBytesBeforeJsonParsing() {
+        listOf(byteArrayOf(0xc0.toByte(), 0xaf.toByte()), ByteArray(TaskDispatchFileParser.MAX_BYTES + 1)).forEach {
+            assertTrue(runCatching { TaskDispatchFileParser.read(it.inputStream()) }.isFailure)
+        }
+    }
 }

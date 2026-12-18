@@ -13,6 +13,7 @@ import com.inspection.demo.protocol.StepCompletePayload
 import com.inspection.demo.protocol.StepRequirements
 import com.inspection.demo.protocol.TaskAckPayload
 import com.inspection.demo.protocol.TaskDispatchPayload
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +29,7 @@ import org.robolectric.annotation.Config
 /** Real disk-backed Room recovery when the phone has already assigned its next task. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
+@org.robolectric.annotation.ConscryptMode(org.robolectric.annotation.ConscryptMode.Mode.OFF)
 class ArchivedTaskRecoveryTest {
     private lateinit var context: Context
     private lateinit var database: InspectionDatabase
@@ -53,7 +55,8 @@ class ArchivedTaskRecoveryTest {
     }
 
     @Before
-    fun setUp() {
+    fun setUp() = runBlocking {
+        installSqliteForLinuxArm()
         context = RuntimeEnvironment.getApplication()
         context.deleteDatabase(databaseName)
         context.getSharedPreferences("phone_inspection_task", Context.MODE_PRIVATE).edit().clear().commit()
@@ -77,7 +80,7 @@ class ArchivedTaskRecoveryTest {
     }
 
     @Test
-    fun lostFinalAckCanBeReplayedFromHistoryWithoutChangingNewTaskOrReport() {
+    fun lostFinalAckCanBeReplayedFromHistoryWithoutChangingNewTaskOrReport() = runBlocking {
         val activeBefore = taskStore.load()
         val historyBefore = taskStore.loadHistory()
         assertTrue(syncStore.markSending("old-task", 100L))
@@ -94,7 +97,7 @@ class ArchivedTaskRecoveryTest {
     }
 
     @Test
-    fun archivedTaskHandshakeReturnsItsTerminalStateWithoutCompletingNewTask() {
+    fun archivedTaskHandshakeReturnsItsTerminalStateWithoutCompletingNewTask() = runBlocking {
         val ack = ProtocolEnvelope(
             type = "task.ack",
             taskId = "old-task",
@@ -103,22 +106,25 @@ class ArchivedTaskRecoveryTest {
             payload = ProtocolCodec.json(TaskAckPayload(true)),
         )
         val replies = mutableListOf<String>()
+        val loaded = taskStore.load("old-task")
         assertTrue(TaskCompletionRecovery.onTaskAcknowledged(
             ack,
             loadSnapshot = { taskId ->
-                taskStore.load(taskId)?.let {
+                loaded?.takeIf { it.taskId == taskId }?.let {
                     TaskCompletionRecovery.Snapshot(it.taskId, it.payload.steps.map { step -> step.id }, it.completedStepIds)
                 }
             },
             sendTaskComplete = replies::add,
         ))
         assertEquals(listOf("old-task"), replies)
+        assertEquals("old-task", TaskCompletionRecovery.terminalFor(ack, taskStore))
+        assertNull(TaskCompletionRecovery.terminalFor(ack.copy(commandId = "bad"), taskStore))
         assertEquals("new-task", taskStore.load()!!.taskId)
         assertTrue(taskStore.load()!!.completedStepIds.isEmpty())
     }
 
     @Test
-    fun unknownOrModifiedHistoricalCompletionIsRejectedWithoutMutatingEitherTask() {
+    fun unknownOrModifiedHistoricalCompletionIsRejectedWithoutMutatingEitherTask() = runBlocking {
         val activeBefore = taskStore.load()
         val oldBefore = taskStore.load("old-task")
         assertNull(taskStore.load("missing-task"))

@@ -32,6 +32,8 @@ object InspectionSyncQueue {
     private const val MAX_BACKOFF_MS = 6L * 60L * 60L * 1000L
     private const val SENDING_TIMEOUT_MS = 5L * 60L * 1000L
 
+    private val terminal = setOf(InspectionSyncEntry.STATE_REJECTED, InspectionSyncEntry.STATE_SUCCEEDED)
+
     fun enqueue(
         entries: List<InspectionSyncEntry>,
         report: InspectionReport,
@@ -58,7 +60,7 @@ object InspectionSyncQueue {
         nowEpochMs: Long = System.currentTimeMillis(),
     ): List<InspectionSyncEntry> =
         entries.map { entry ->
-            if (entry.reportId == reportId && entry.state != InspectionSyncEntry.STATE_SUCCEEDED) {
+            if (entry.reportId == reportId && entry.state !in terminal && entry.state != InspectionSyncEntry.STATE_SENDING) {
                 entry.copy(
                     state = InspectionSyncEntry.STATE_SENDING,
                     lastError = null,
@@ -77,8 +79,7 @@ object InspectionSyncQueue {
         nowEpochMs: Long,
     ): List<InspectionSyncEntry> = entries.map { entry ->
         if (entry.state != InspectionSyncEntry.STATE_SENDING ||
-            entry.sendingAtEpochMs <= 0L ||
-            nowEpochMs - entry.sendingAtEpochMs < SENDING_TIMEOUT_MS
+            entry.sendingAtEpochMs > 0L && nowEpochMs - entry.sendingAtEpochMs in 0 until SENDING_TIMEOUT_MS
         ) {
             entry
         } else {
@@ -95,7 +96,7 @@ object InspectionSyncQueue {
 
     fun markSucceeded(entries: List<InspectionSyncEntry>, reportId: String): List<InspectionSyncEntry> =
         entries.map { entry ->
-            if (entry.reportId == reportId) {
+            if (entry.reportId == reportId && entry.state !in terminal) {
                 entry.copy(
                     state = InspectionSyncEntry.STATE_SUCCEEDED,
                     nextAttemptAtEpochMs = 0L,
@@ -111,7 +112,7 @@ object InspectionSyncQueue {
         nowEpochMs: Long,
         reason: String,
     ): List<InspectionSyncEntry> = entries.map { entry ->
-        if (entry.reportId != reportId) return@map entry
+        if (entry.reportId != reportId || entry.state in terminal) return@map entry
         val attempts = entry.attempts + 1
         entry.copy(
             state = InspectionSyncEntry.STATE_FAILED,
@@ -127,7 +128,7 @@ object InspectionSyncQueue {
         reportId: String,
         reason: String,
     ): List<InspectionSyncEntry> = entries.map { entry ->
-        if (entry.reportId == reportId) {
+        if (entry.reportId == reportId && entry.state !in terminal) {
             entry.copy(
                 state = InspectionSyncEntry.STATE_REJECTED,
                 nextAttemptAtEpochMs = Long.MAX_VALUE,

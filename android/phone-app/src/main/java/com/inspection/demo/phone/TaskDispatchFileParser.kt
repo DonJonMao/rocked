@@ -13,6 +13,18 @@ data class ImportedTaskDispatch(
 object TaskDispatchFileParser {
     const val MAX_BYTES = 2 * 1024 * 1024
 
+    fun read(input: java.io.InputStream): String {
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            require(output.size() + n <= MAX_BYTES) { "任务文件过大（上限 2 MB）" }
+            output.write(buffer, 0, n)
+        }
+        return Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(output.toByteArray())).toString()
+    }
+
     fun parse(raw: String): Result<ImportedTaskDispatch> = runCatching {
         require(raw.isNotBlank()) { "任务文件为空" }
         require(raw.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) { "任务文件过大（上限 2 MB）" }

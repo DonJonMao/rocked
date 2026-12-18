@@ -1,86 +1,70 @@
 #!/usr/bin/env bash
+# No devices or field credentials. Force every unit-test task to produce fresh XML.
 set -euo pipefail
-
-# Reproducible no-device validation for the two-app Glass3 project. It does
-# not need AK/SK or a connected device; those remain field-only checks.
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$ROOT_DIR"
-
+cd "$(dirname "$0")"
+umask 077
+unset ROCKED_LIVE_TEST DEVICE_TOKEN
 if [[ -z "${JAVA_HOME:-}" && -x "/opt/homebrew/opt/openjdk@17/bin/java" ]]; then
   export JAVA_HOME="/opt/homebrew/opt/openjdk@17"
 fi
-
+if [[ -n "${JAVA_HOME:-}" ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
 echo "== shell syntax =="
-bash -n device-preflight.sh field-install.sh field-diagnostics.sh field-commission.sh field-script-smoke.sh release-check.sh package-release.sh sync-candidate.sh host-smoke.sh
-grep -Fq 'abortBroadcast()' glass-app/src/main/java/com/inspection/demo/glass/MainActivity.kt
-! rg -q 'Manifest\.permission\.BLUETOOTH_ADVERTISE' phone-app/src/main/java/com/inspection/demo/phone/MainActivity.kt
-
-echo "== environment and artifact preflight =="
-./device-preflight.sh
-
-echo "== Gradle tests, lint and APKs =="
-./gradlew \
-  :protocol:test \
-  :phone-app:test \
-  :phone-app:lint \
-  :glass-app:lint \
-  assembleDebug \
-  :phone-app:assembleRelease \
-  :glass-app:assembleRelease \
-  --console=plain
-
-echo "== post-build artifact preflight =="
-./device-preflight.sh
-
-echo "== offline field script smoke =="
-./field-script-smoke.sh
-
-echo "== Release signature check =="
-./release-check.sh
-
-echo "== APK hashes =="
-hash_file() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1"
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1"
-  else
-    echo "找不到 sha256sum 或 shasum，无法输出 APK 哈希" >&2
-    return 1
-  fi
-}
-hash_file phone-app/build/outputs/apk/debug/phone-app-debug.apk
-hash_file glass-app/build/outputs/apk/debug/glass-app-debug.apk
-release_apk_path() {
-  local module="$1"
-  local release_dir="$ROOT_DIR/$module/build/outputs/apk/release"
-  local signed="$release_dir/$module-release.apk"
-  local unsigned="$release_dir/$module-release-unsigned.apk"
-  if [[ -s "$signed" ]]; then
-    printf '%s\n' "$signed"
-  else
-    printf '%s\n' "$unsigned"
-  fi
-}
-hash_file "$(release_apk_path phone-app)"
-hash_file "$(release_apk_path glass-app)"
-
-echo "== Candidate bundle =="
-./sync-candidate.sh
-CANDIDATE_DIR="$ROOT_DIR/../artifacts/rokid-rc-20261106"
-if command -v sha256sum >/dev/null 2>&1; then
-  (cd "$CANDIDATE_DIR" && sha256sum -c SHA256SUMS)
-else
-  (cd "$CANDIDATE_DIR" && shasum -a 256 -c SHA256SUMS)
-fi
-grep -Fq "# inspection-demo Rokid Glass3 Enterprise 候选包" "$CANDIDATE_DIR/README.md"
-test -s "$CANDIDATE_DIR/docs/FIELD_HANDOFF.md"
-test -s "$CANDIDATE_DIR/docs/local.properties.example"
-test -s "$CANDIDATE_DIR/docs/LEADERSHIP_STATUS.md"
-test -x "$CANDIDATE_DIR/docs/field-commission.sh"
-if rg -q '/Users/|/opt/homebrew|/inspection-demo/artifacts' "$CANDIDATE_DIR/README.md" "$CANDIDATE_DIR/docs" --glob '*.md'; then
-  echo "候选现场文档不应包含开发机绝对路径" >&2
+for script in ./*.sh; do bash -n "$script"; done
+if grep -ER 'Manifest\.permission\.BLUETOOTH_ADVERTISE' phone-app/src/main/java >/dev/null; then
+  echo "手机端不得主动申请蓝牙广播权限" >&2
   exit 1
 fi
+grep -FRq 'abortBroadcast()' glass-app/src/main/java
 
+gradle_args=(--console=plain)
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --offline|--no-daemon|--max-workers=*) gradle_args+=("$1"); shift ;;
+    -I|--init-script) gradle_args+=("$1" "$2"); shift 2 ;;
+    *) echo "主机回归只接受离线、Gradle 进程或仓库初始化选项" >&2; exit 2 ;;
+  esac
+done
+for module in protocol phone-app glass-app; do
+  for variant in Debug Release; do
+    gradle_args+=(":${module}:test${variant}UnitTest" --rerun ":${module}:lint${variant}" ":${module}:assemble${variant}")
+  done
+done
+echo "== Gradle tests, lint and APKs =="
+started="$(python3 -c 'import time; print(time.time_ns())')"
+./gradlew "${gradle_args[@]}"
+
+echo "== JUnit XML =="
+python3 - "$started" <<'PY'
+from pathlib import Path
+import sys, xml.etree.ElementTree as ET
+for module in ("protocol", "phone-app", "glass-app"):
+    for variant in ("Debug", "Release"):
+        source = Path(module) / "build/test-results" / f"test{variant}UnitTest"
+        totals = dict.fromkeys(["tests", "skipped", "errors", "failures"], 0)
+        for report in source.glob("TEST-*.xml"):
+            if report.stat().st_mtime_ns < int(sys.argv[1]):
+                sys.exit(f"{module} {variant} 发现过期 XML")
+            suite = ET.parse(report).getroot()
+            for key in totals:
+                totals[key] += int(suite.attrib.get(key, 0))
+        print(module, variant, totals)
+        if totals["tests"] <= totals["skipped"] or totals["failures"] or totals["errors"]:
+            sys.exit(f"{module} {variant} 缺少成功执行的测试，或存在失败")
+PY
+echo "== Single-task evidence archive and simulated USB retrieval =="
+python3 export-smoke.py -v
+echo "== Release inspection. Unsigned builds cannot be installed or copied. =="
+./release-check.sh --allow-unsigned
+echo "== Offline routing and signature checks =="
+./field-script-smoke.sh
+echo "== Private signed Debug bundle =="
+output="$(./sync-candidate.sh)"
+echo "$output"
+directory="$(printf '%s\n' "$output" | tail -1)"
+"$directory/install-mac.sh"
+if command -v sha256sum >/dev/null; then
+  (cd "$directory" && sha256sum -c SHA256SUMS)
+else
+  (cd "$directory" && shasum -a 256 -c SHA256SUMS)
+fi
 echo "HOST SMOKE PASSED"

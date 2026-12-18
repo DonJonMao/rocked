@@ -53,19 +53,15 @@ internal object ReportUploadHttpClient {
                     output.write(entry.reportJson.toByteArray(StandardCharsets.UTF_8))
                 }
                 val status = connection.responseCode
-                val reason = (if (status >= 400) connection.errorStream else connection.inputStream)
-                    ?.bufferedReader()
-                    ?.use { it.readText() }
-                    ?.take(500)
-                    .orEmpty()
+                // The endpoint contract is status-only. Never buffer, log or retain remote bodies.
                 when (ReportSyncPolicy.classifyHttpStatus(status)) {
                     ReportSyncPolicy.Disposition.SUCCESS -> ReportUploadResult.Success
-                    ReportSyncPolicy.Disposition.RETRY -> ReportUploadResult.Retry("HTTP $status $reason")
+                    ReportSyncPolicy.Disposition.RETRY -> ReportUploadResult.Retry("HTTP $status")
                     ReportSyncPolicy.Disposition.REJECT -> {
                         val message = if (status in 300..399) {
                             "报告上传不允许 HTTP 重定向"
                         } else {
-                            "HTTP $status $reason"
+                            "HTTP $status"
                         }
                         ReportUploadResult.PermanentFailure(message)
                     }
@@ -73,6 +69,6 @@ internal object ReportUploadHttpClient {
             } finally {
                 connection.disconnect()
             }
-        }.getOrElse { error -> ReportUploadResult.Retry(error.message ?: "网络请求失败") }
+        }.getOrElse { ReportUploadResult.Retry("网络请求失败") }
     }
 }
