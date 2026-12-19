@@ -15,7 +15,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.ConscryptMode
+import java.io.File
 import java.net.InetAddress
+import javax.net.ssl.HttpsURLConnection
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -83,8 +85,132 @@ class ReportOriginTest {
         }
     }
 
+    @Test fun clearingASessionDuringUploadPreventsTheNextRequest() = runBlocking {
+        val fixture = InspectionHttpsLoopbackTest()
+        val previous = HttpsURLConnection.getDefaultSSLSocketFactory()
+        val directory = java.nio.file.Files.createTempDirectory("inspection-session-").toFile()
+        val ssl = try { fixture.context(directory) } finally { directory.deleteRecursively() }
+        val server = ssl.serverSocketFactory.createServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val listener = thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                socket.use {
+                    val route = fixture.readRequest(it).first
+                    requests.add(route)
+                    if (route == "POST reports") SyncSession.update("")
+                    it.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+            }
+        }
+        try {
+            HttpsURLConnection.setDefaultSSLSocketFactory(ssl.socketFactory)
+            val url = "https://127.0.0.1:${server.localPort}/api/inspection/reports"
+            SyncSession.update("synthetic")
+            assertTrue(store.saveServerDispatch("session", task, url).accepted)
+            complete("session")
+            val worker = TestListenableWorkerBuilder.from(app, InspectionSyncWorker::class.java).build()
+            worker.upload(url, "synthetic", db)
+            assertEquals(listOf("POST reports"), requests.toList())
+            assertEquals(InspectionSyncEntry.STATE_FAILED, PhoneSyncStore(app, db, url).load().single().state)
+        } finally {
+            HttpsURLConnection.setDefaultSSLSocketFactory(previous)
+            server.close()
+            listener.join(2000)
+        }
+    }
+
     private val endpoint = "https://archive.example.invalid/api/inspection/reports"
     private val other = "https://archive.example.invalid/other/reports"
+
+    private fun withMinimum(count: Int) = task.copy(steps = task.steps.map {
+        if (it.id == "second") it.copy(requirements = it.requirements.copy(minPhotos = count)) else it
+    })
+
+    private suspend fun submitPhotos(id: String): StepCompletePayload {
+        assertTrue(store.markStepComplete(id, StepCompletePayload("first", 1, assetCode = "A-1", confirmed = true)).accepted)
+        val image = File("../../protocol/photo-0001.png")
+        val ids = (1..31).map { "photo-$it" }
+        ids.forEach { key ->
+            val file = File(app.cacheDir, "$key.png")
+            image.copyTo(file)
+            val meta = EvidenceArchive.describe(file, key, "second")
+            assertTrue(store.receivePhoto(id, meta, file).accepted)
+        }
+        return StepCompletePayload("second", 2, result = "normal", confirmed = true, photoIds = ids)
+    }
+
+    @Test fun serverLimitCountsOnlySelectedEvidenceAndLeavesRejectedStepEditable() = runBlocking {
+        val id = "limit"
+        assertTrue(store.saveServerDispatch(id, withMinimum(30), endpoint).accepted)
+        val submitted = submitPhotos(id)
+        val prior = store.load()
+        val refused = store.markStepComplete(id, submitted)
+        assertFalse("v1 would reject this immutable report at upload", refused.accepted)
+        assertTrue(refused.reason.orEmpty().contains("30"))
+        store = PhoneTaskStore(app, db)
+        assertEquals(prior, store.load())
+        assertTrue(PhoneSyncStore(app, db).load().isEmpty())
+        // Keep the replacement and explicitly omit the old image. Neither is discarded by Room.
+        val corrected = submitted.copy(photoIds = submitted.photoIds.drop(1))
+        assertTrue(store.markStepComplete(id, corrected).accepted)
+        assertTrue(store.markStepComplete(id, StepCompletePayload("third", 3, confirmed = true)).terminal)
+        assertTrue(store.markStepComplete(id, corrected).accepted)
+        assertEquals(31, store.load()!!.photoIds.size)
+        assertEquals(corrected.photoIds, store.report(id)!!.steps[1].photos.map { it.photoId })
+        assertEquals(id, PhoneSyncStore(app, db, endpoint).due().single().taskId)
+    }
+
+    @Test fun serverRejectsImpossibleMinimumBeforeReservingTheActiveSlot() = runBlocking {
+        val refused = store.saveServerDispatch("invalid", withMinimum(31), endpoint)
+        assertFalse("Cannot satisfy both minPhotos and the v1 upload limit", refused.accepted)
+        assertTrue(refused.reason.orEmpty().contains("30"))
+        assertNull(store.load())
+        assertTrue(store.loadHistory().isEmpty())
+        assertTrue(store.saveServerDispatch("valid", withMinimum(30), endpoint).accepted)
+    }
+
+    @Test fun offlineFileStillCommitsAndReplaysThirtyOneRequiredPhotos() = runBlocking {
+        val id = "file"
+        val raw = ProtocolCodec.encode(ProtocolEnvelope("task.dispatch", taskId = id, sentAt = "2026-12-18T10:00:00Z",
+            commandId = ProtocolCommandIds.dispatch(id), payload = ProtocolCodec.json(withMinimum(31))))
+        val item = TaskDispatchFileParser.parse(raw).getOrThrow()
+        assertTrue(store.saveDispatch(item.taskId, item.payload).accepted)
+        val submitted = submitPhotos(id)
+        assertFalse(store.markStepComplete(id, submitted.copy(photoIds = submitted.photoIds.take(30))).accepted)
+        assertTrue(store.markStepComplete(id, submitted).accepted)
+        assertTrue(store.markStepComplete(id, StepCompletePayload("third", 3, confirmed = true)).terminal)
+        store = PhoneTaskStore(app, db)
+        assertTrue(store.markStepComplete(id, submitted).accepted)
+        assertEquals(31, store.report(id)!!.steps[1].photos.size)
+        assertTrue(PhoneSyncStore(app, db, endpoint).load().isEmpty())
+    }
+
+    @Test fun olderServerSnapshotRemainsReadableAndExistingSubmissionCanBeReplayed() = runBlocking {
+        val id = "legacy-limit"
+        assertTrue(store.saveServerDispatch(id, task, endpoint).accepted)
+        val submitted = submitPhotos(id)
+        // Reconstruct an active assignment from an older client that accepted an impossible minimum.
+        suspend fun restore(snapshot: TaskDispatchPayload) {
+            val active = db.taskSnapshotDao().loadActive()!!
+            val history = db.taskHistoryDao().find(id)!!
+            val state = com.google.gson.JsonParser.parseString(active.stateJson).asJsonObject
+            state.getAsJsonObject("envelope").add("payload", ProtocolCodec.json(snapshot))
+            val raw = state.toString()
+            db.taskSnapshotDao().saveActive(active.copy(stateJson = raw))
+            db.taskHistoryDao().upsert(history.copy(stateJson = raw))
+            store = PhoneTaskStore(app, db)
+        }
+        restore(withMinimum(31))
+        assertTrue(store.saveServerDispatch(id, withMinimum(31), endpoint).existing)
+        assertFalse(store.markStepComplete(id, submitted.copy(photoIds = submitted.photoIds.take(30))).accepted)
+        assertTrue(store.markStepComplete(id, submitted).accepted)
+        assertEquals(submitted, store.load()!!.completions["second"])
+        // An older, already committed 31-photo step must also replay under a regular minimum.
+        restore(task)
+        assertTrue(store.markStepComplete(id, submitted).accepted)
+        assertFalse(store.markStepComplete(id, submitted.copy(photoIds = submitted.photoIds.take(30))).accepted)
+    }
 
     @Test fun onlyAnOriginalAuthenticatedReceiptAuthorizesTheExactFrozenReport() = runBlocking {
         assertFalse(store.saveServerDispatch("demo", task.copy(demo = true), endpoint).accepted)

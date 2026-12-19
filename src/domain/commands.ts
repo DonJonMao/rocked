@@ -1,9 +1,14 @@
+import { photoIssue, usablePhoto } from './evidence';
 import { createInitialState } from '../data/seed';
 import type { AppState, AuditEvent, Command, Draft, StepDefinition, StepRecord, Task, Template } from './types';
 import { allowedResults, allowsStepResult, isInactive, readingErrors, resultLabel } from './readings';
 
+export const isCabinet = (template: Template) => ['template-cabinet-inspection', 'demo-cabinet'].includes(template.id);
+export const isActive = (task: Task) => task.status !== 'completed' && task.status !== 'needs_review';
+
 export function validateTemplate(template: Template): string[] {
   const errors: string[] = [];
+  if (isCabinet(template) && template.category !== undefined) errors.push('机柜模板类别无效');
   if (!template.name.trim()) errors.push('请填写模板名称');
   if (!Number.isInteger(template.version) || template.version < 1) errors.push('版本号必须为正整数');
   if (template.steps.length < 3) errors.push('至少保留一个内部检查项');
@@ -15,6 +20,8 @@ export function validateTemplate(template: Template): string[] {
   template.steps.forEach((step, index) => {
     if (!step.id.trim() || ids.has(step.id)) errors.push(`第 ${index + 1} 步的步骤 ID 为空或重复`);
     ids.add(step.id);
+    if (!step.instruction.trim()) errors.push(`请填写第 ${index + 1} 步的操作说明`);
+    if (step.type !== 'photo_check' && step.fields?.length) errors.push('设备核验和提交记录不能要求填写读数');
     const fieldIds = new Set<string>();
     for (const field of step.fields ?? []) {
       if (!field.id || fieldIds.has(field.id) || !field.label.trim()) errors.push(`第 ${index + 1} 步的读数字段无效或重复`);
@@ -39,7 +46,7 @@ export function validateStep(task: Task, step: StepDefinition, record: StepRecor
     if (record.draft.assetCode?.trim() !== task.assetSnapshot.code) {
       errors.push(`资产码不匹配，请核对目标设备 ${task.assetSnapshot.name}（${task.assetSnapshot.code}）`);
     }
-    if (!record.draft.confirmed) errors.push('请确认设备名称和位置一致');
+    if (record.draft.confirmed !== true) errors.push('请确认设备名称和位置一致');
   }
   if (record.photoIds.length < step.requirements.minPhotos) {
     errors.push(`请先拍摄或选择至少 ${step.requirements.minPhotos} 张照片`);
@@ -59,12 +66,13 @@ export function validateStep(task: Task, step: StepDefinition, record: StepRecor
   errors.push(...readingErrors(step, record.draft));
   if (step.type === 'review_submit') {
     if (task.stepRecords.slice(0, -1).some((entry) => entry.status !== 'completed')) errors.push('请先完成前面的全部步骤');
-    if (!record.draft.confirmed) errors.push('请勾选“我已核对以上记录”');
+    if (record.draft.confirmed !== true) errors.push('请勾选“我已核对以上记录”');
   }
   return errors;
 }
 
 function checkDraft(draft: Draft): void {
+  if (draft.confirmed !== undefined && typeof draft.confirmed !== 'boolean') throw new Error('确认标记格式无效');
   if (draft.result !== undefined && !['normal', 'abnormal', 'shutdown', 'standby', 'not_applicable'].includes(draft.result)) throw new Error('检查结果无效，只能选择正常或异常等约定状态');
   if (draft.note !== undefined && typeof draft.note !== 'string') throw new Error('异常说明格式无效');
   if (draft.assetCode !== undefined && typeof draft.assetCode !== 'string') throw new Error('资产码格式无效');
@@ -98,11 +106,22 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
     return next;
   }
   const event = (task: Task, type: string, summary: string, stepId?: string): void => {
-    const entry: AuditEvent = { id: `event-${command.commandId}`, commandId: command.commandId, taskId: task.id, stepId, type, occurredAt: now, summary, sequence: state.events.length };
-    next.events = [...state.events, entry];
+    const id = type === 'needs_review' ? `review-${command.commandId}` : `event-${command.commandId}`;
+    const entry: AuditEvent = { id, commandId: command.commandId, taskId: task.id, stepId, type, occurredAt: now, summary, sequence: next.events.length };
+    next.events = [...next.events, entry];
+  };
+  const assign = (snapshot: Pick<Task, 'templateSnapshot' | 'assetSnapshot' | 'assigneeSnapshot' | 'schedule'>): Task => {
+    const id = `task-${command.commandId}`;
+    if (state.tasks.some(item => item.id === id)) throw new Error('任务编号重复，请重试');
+    const steps = snapshot.templateSnapshot.steps;
+    return {
+      ...structuredClone(snapshot), id, status: 'assigned', currentStepId: steps[0].id,
+      stepRecords: steps.map((step, index) => ({ stepId: step.id, status: index === 0 ? 'current' : 'locked', draft: {}, photoIds: [] })),
+      createdAt: now, revision: 1,
+    };
   };
   if (command.type === 'dispatch') {
-    if (state.tasks.some((task) => task.status !== 'completed')) throw new Error('请先完成当前任务，再下发新任务');
+    if (state.tasks.some(isActive)) throw new Error('请先完成当前任务，再下发新任务');
     const asset = state.assets.find((entry) => entry.id === command.assetId);
     const assignee = state.assignees.find((entry) => entry.id === command.assigneeId);
     if (!asset || !assignee) throw new Error('请选择有效的目标设备和执行人');
@@ -111,18 +130,13 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
     if (template.assetIds ? !template.assetIds.includes(asset.id) : asset.type !== 'cabinet') throw new Error('目标设备不属于所选巡检模板');
     if (template.source) {
       const schedule = command.schedule;
-      if (!schedule || !/^\d{4}-\d{2}-\d{2}$/.test(schedule.date) || Number.isNaN(Date.parse(schedule.date)) || new Date(schedule.date).toISOString().slice(0, 10) !== schedule.date || !template.timeSlots?.includes(schedule.time) || !['白班', '夜班'].includes(schedule.shift)) throw new Error('请填写有效的巡检日期、时段和班次');
+      if (schedule?.engineer?.trim() && template.source.page !== 1) throw new Error('本表没有值班工程师栏');
+      if (!schedule || !/^\d{4}-\d{2}-\d{2}$/.test(schedule.date) || schedule.date.startsWith('0000-') || Number.isNaN(Date.parse(schedule.date)) || new Date(schedule.date).toISOString().slice(0, 10) !== schedule.date || !template.timeSlots?.includes(schedule.time) || !['白班', '夜班'].includes(schedule.shift)) throw new Error('请填写有效的巡检日期、时段和班次');
     }
     const templateErrors = validateTemplate(template);
     if (templateErrors.length) throw new Error(templateErrors.join('\n'));
-    const task: Task = {
-      id: `task-${command.commandId}`, templateSnapshot: structuredClone(template),
-      assetSnapshot: { ...asset }, assigneeSnapshot: { ...assignee }, status: 'assigned',
-      currentStepId: template.steps[0].id,
-      stepRecords: template.steps.map((step, index) => ({ stepId: step.id, status: index === 0 ? 'current' : 'locked', draft: {}, photoIds: [] })),
-      schedule: template.source ? structuredClone(command.schedule) : undefined,
-      createdAt: now, revision: 1,
-    };
+    const task = assign({ templateSnapshot: template, assetSnapshot: asset, assigneeSnapshot: assignee,
+      schedule: template.source ? command.schedule : undefined });
     next.tasks = [...state.tasks, task];
     event(task, 'assigned', `已下发（演示）：${asset.name} · ${assignee.name}`);
     return next;
@@ -146,16 +160,34 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
     event(task, 'resumed', '继续巡检，恢复原步骤', task.currentStepId);
   } else {
     const { step, record, index } = assertCurrent(task, command.expectedStepId);
-    if (command.type === 'draft') {
+    if (command.type === 'reinspect') {
+      if (command.confirmed !== true) throw new Error('请再次确认是否保留原单并复检');
+      if (previous.revision !== command.expectedRevision) throw new Error('复检确认已过期，请刷新并重新核对');
+      const issue = photoIssue(previous, state.photos, 'submitted');
+      if (!issue) throw new Error('已提交步骤的照片完整，无需复检');
+      if (state.tasks.some(item => item.id !== task.id && isActive(item))) throw new Error('已有其他未完成的任务');
+      const { templateSnapshot, assetSnapshot, assigneeSnapshot, schedule } = previous;
+      const replacement = assign({ templateSnapshot, assetSnapshot, assigneeSnapshot,
+        schedule: schedule && { date: schedule.date, time: schedule.time, shift: schedule.shift } });
+      replacement.reinspectionOf = task.id;
+      task.status = 'needs_review';
+      task.review = { at: now, reason: issue.message, replacementId: replacement.id };
+      next.tasks.push(replacement);
+      event(task, 'needs_review', `保留原单待复查。\n${issue.message}`);
+      event(replacement, 'assigned', `复检单已下发（演示）：${assetSnapshot.name} · ${assigneeSnapshot.name}`);
+    } else if (command.type === 'draft') {
       checkDraft(command.draft);
       record.draft = { ...record.draft, ...command.draft };
     } else if (command.type === 'addPhoto') {
       const photo = command.photo;
       if (photo.taskId !== task.id || photo.stepId !== step.id) throw new Error('图片与采集时的任务或步骤不一致，已取消保存');
-      if (state.photos.some((entry) => entry.id === photo.id)) throw new Error('图片编号重复，请重新采集');
+      if (state.photos.some(entry => entry.id === photo.id) ||
+          state.tasks.some(entry => entry.stepRecords.some(item => item.photoIds.includes(photo.id)))) {
+        throw new Error('图片编号重复，请重新采集');
+      }
       if (!photo.blob || photo.blob.size === 0 || photo.blob.size > 10 * 1024 * 1024) throw new Error('图片不能为空，大小不能超过 10MB');
       if (!['image/jpeg', 'image/png', 'image/webp'].includes(photo.blob.type)) throw new Error('仅支持 JPEG、PNG、WebP 图片');
-      if (!(photo.width > 0 && photo.height > 0)) throw new Error('图片无法解码，请选择有效图片');
+      if (!usablePhoto(photo)) throw new Error('图片无法解码，请选择有效图片');
       if (!['fixture', 'upload', 'camera'].includes(photo.source)) throw new Error('图片来源无效');
       record.photoIds.push(photo.id);
       next.photos = [...state.photos, { ...photo, isDemo: photo.source === 'fixture' }];
@@ -163,7 +195,8 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
     } else if (command.type === 'deletePhoto') {
       if (!record.photoIds.includes(command.photoId)) throw new Error('当前步骤不存在该照片');
       record.photoIds = record.photoIds.filter((id) => id !== command.photoId);
-      next.photos = state.photos.filter((photo) => photo.id !== command.photoId);
+      // A damaged reference can point at another step's photo. Only unlink our own bytes.
+      next.photos = state.photos.filter(photo => photo.id !== command.photoId || photo.taskId !== task.id || photo.stepId !== step.id);
       event(task, 'photo_deleted', `删除当前步骤照片：${step.title}`, step.id);
     } else if (command.type === 'complete') {
       if (command.draft) {
@@ -173,8 +206,8 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
       // On check steps, pressing the explicit completion action is the worker's confirmation.
       if (step.type === 'photo_check') record.draft.confirmed = true;
       const errors = validateStep(task, step, record);
-      const hasMissingBlob = record.photoIds.some((id) => !state.photos.some((photo) => photo.id === id && photo.taskId === task.id && photo.stepId === step.id));
-      if (hasMissingBlob) errors.push('照片尚未成功保存，请重新采集后重试');
+      const issue = photoIssue(task, state.photos, step.type === 'review_submit' ? undefined : { stepId: step.id });
+      if (issue) errors.push(issue.message);
       if (errors.length) throw new Error(errors.join('\n'));
       record.status = 'completed';
       record.confirmedAt = now;

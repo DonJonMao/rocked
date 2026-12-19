@@ -1,5 +1,61 @@
 # Glass 3 0.2.1 验收记录
 
+## 2026-12-19 · 版本代码 4
+
+本轮从同仓库的 `glass3/0.2.1` 分支 `ad07d8104f532d61f965951749b6be80b84300cc` 继续，独立复核基线为 `680088e52dd6357ee2ec03e1391384dd106de1de`。附件 `Glass3_680088e_Regression_Kit (1).zip` 的 SHA-256 为 `66b9580a03b88f5113156097ef784f2c9ea93825e540c9f8bb4c642183f7eed6`，与同名无后缀包逐字节一致。下列证据均为主机结果。旧版本、原审查 01–23 项和现场待验项在后文保留。
+
+### 当前私有安装包
+
+构建机上的受控取件路径为 `/home/sn_maozhifang/rocked/android/.private/Glass3-Mac-0.2.1-build4-debug.zip`。同目录附同名 `.zip.sha256`。仅含眼镜 Debug APK，包名 `com.inspection.demo.glass`，版本 0.2.1（4），最低 API 29，目标 API 34，无原生库。手机模式另需配套手机应用及授权。旧包均保留，请按完整文件名与下表取件。
+
+| 文件或签名 | SHA-256 |
+|---|---|
+| Glass3-Mac-0.2.1-build4-debug.zip | `afbccd436a8e6c38e152c7fdf87d1c8ffdfb8fcdd80233b0136c24027cc71f80` |
+| apk/glass-app-debug.apk | `ae0435e0b363bbe94e6a433daca5df26e1182252835886c18876d7f6625fc091` |
+| Android Debug 证书 | `54691e01b8330af8dc395e8dd1de0b193764161a8e31cd87c97bbf29aaa627f5` |
+| 演示台账 | `9c04477cab2e113056dcdcf5dfe237fa469d7a2e709ea7a81235bd4c7e9602e5` |
+| samples/synthetic.zip | `1dd16af565573ec919e2a05bba1831b63bf68f2b5b7fccbe87e2722832594d60` |
+
+在 Mac 以已有 SSH 别名代入 `HOST`，也可通过其他已授权的私有通道取件。先核对整包，再在新目录核对载荷，按包内 README 准备 JDK 17、Android SDK Platform Tools、Build Tools 34 和 Python 3.8+。预检及升级前保留现有记录，禁止卸载、清数据或降级。
+
+```bash
+HOST='替换为已授权的构建机 SSH 别名'
+ZIP=Glass3-Mac-0.2.1-build4-debug.zip
+SUM=afbccd436a8e6c38e152c7fdf87d1c8ffdfb8fcdd80233b0136c24027cc71f80
+umask 077
+cd "$(mktemp -d "$HOME/Downloads/Glass3-XXXXXXXX")" &&
+  scp "$HOST:/home/sn_maozhifang/rocked/android/.private/$ZIP" . &&
+  printf '%s  %s\n' "$SUM" "$ZIP" | shasum -a 256 -c - &&
+  unzip -q "$ZIP" && cd "${ZIP%.zip}" && shasum -a 256 -c SHA256SUMS
+```
+
+在 Linux 主机解压到含中文和空格的新目录，清单覆盖自身以外全部 16 项。比对构建 APK、包内脚本和手册，复核可执行位、apksigner v2 与 aapt2 信息。合成报告回读 11 步，冷机 958 kPa 异常、03:12、步骤关联、照片摘要及 PNG 实际解码 24×16 均正确。新脚本也可读取两份 0.2.0 及 0.2.1（3）包里的合成报告。证据见 `independent.log` 和 `old-samples.log`。
+
+三份 `verify-Glass*.log` 分别记录 0.2.0 合并前、合并后和 0.2.1（3）升级至（4）的模拟 ADB 演练。使用同一最终 ZIP 复测只读、首装、同签升级、拒绝降级、异签和载荷篡改，全部通过。每次均使用包内的脚本重跑 7 项导出测试。取件副本与原件逐字节相同，文件权限 0600，旧包摘要未改变，见 `pickup.log`。实际运行计数和警告见[执行计划](../EXECUTION_PLAN.md)。
+
+### 复现与改动
+
+日志文件名相对于构建机私有目录 `~/rocked-021-recheck.cEDfcobd/`。本轮未改附件期待值、台账、协议示例、基准 gzip 或边界输入。按附件对基线做参考补丁适用性检查，保留现有生产代码中的历史回放、输入原值和来源校验。
+
+| 目标 | 独立复现 | 修复与复验 |
+|---|---|---|
+| 错单、暂停与中止 | `base-glass.xml` 中取消、回工作台、中止、两种前项坏图及慢写共 6 项失败 | 保留建单前核对、取消空单、暂停查历史、选择原因并再次确认中止。重启恢复原草稿，原子写失败不释放，待手机回执及终态不能本机撤销。正常历史可导出。 |
+| 前项坏图与拍摄归属 | 第 2 项交图后删图或同名换图，在后续终审、重启后都无法安全转出。另复现旧照片编号被复检占用、迟到回调错配、回调后换图 | 终审拒绝并指出项号和图号。待复查原单只读，复检以新 ID 重新核验、采集、确认。关联前复查请求、任务、当前步骤、原件和既有编号。清理时需确认无人引用。损坏的邻单保留原件，允许完好活动单拍照。见 `checkui-{before,after}.xml` 和 `neighbor-{before,after}.xml`。 |
+| 镜腿、休眠与拍照 | 输入 122 仅存 1。新测在确认中止处按下、休眠、唤醒松开会误中止 | 暂停时取消未完成的按键。模拟镜腿 30 码中位数从 101 降至 59，错码 30/30 拒绝。B4-CHILLER-1 从 85 滑 21 击降至 39 滑 21 击。参见[逐码记录](GLASS3_SDK_NOTES.md#021-镜腿录入)。对照 `sdk.log` 核对实际 2.2.2-E 的媒体服务和 V2 拍照能力。未测真实广播顺序和耗时。 |
+| 规则一致性 | `base.log` 和 `base.csv` 从 C0004 起共 86 个电气误收，与附件 CSV 相同。独立边界 Web 错 3 个、Python 错 4 个 | `final.log`、`final.csv`、`jvm.log`、`https-final.log`。Web 生成输入与附件、Kotlin 解压资源逐字节一致。1,184 例逐条相同，均为 547 允许、637 拒绝。另 11 例均为 4 允许、7 拒绝。全单校验断言拒绝原因。另验 120 组派单、12 份 Schema、机柜必拍、非法单 422 不入库和合法单归档。 |
+| Web 数据和复检 | `web/before-13.log` 中 13 项失败。补全终审检查后，`web/reinspect-before-{unit,browser}.log` 复现已交项失图无出口 | 明确清除旧草稿多余字段，阻断非布尔确认、错误派单及残缺报告导出。仅移除当前失效引用，其他步骤照片不被删除。已交步骤坏引用可二次确认复检，原单、复检单和双份审计在同一 IndexedDB 事务写入。新单不带入工程师、草稿、照片或结论。写入失败可重试，过期确认被拒。缺少历史图像摘要，不能仅凭 Web 旧记录证明同尺寸替换前的内容。 |
+| 手机上传与服务边界 | `phone/adjacent-before.xml` 复现元数据 POST 后同大小换图仍 PUT，`phone/session-before.xml` 复现清除会话后继续请求，`phone/limit-before.xml` 复现每项 31 张导致不可归档 | 对应 `*-after.xml` 已通过。逐次请求核验会话，发送前复查单张原件并直接发送已核字节。服务器单按实际选中引用检查单项上限 30，拒绝时仍可更正，不自动删图。文件导入保留 31 张回归。演示及来源未知积压不发送。已发出的请求不能撤回，历史超限记录需与派单方核对。见[同步约定](REPORT_SYNC_CONTRACT.md)。 |
+| API 与旧回执 | `api/guard-before.log` 和 `api/dates-before.log` 共 27 个拒绝用例失败。严格解析后另发现 4 个旧回放失败及 OpenAPI 丢失类型 | 统一设备、班次、日期、人员、字段、选项和上下界，机柜新增步骤也须拍照。旧输入的兼容解析仅供查找匹配原回执，不能新增。见 `api/replay-before.log`、`api/openapi-route-before.log`、`api/typed-all.log` 和 `api/typed-console.log`。 |
+| 离线报告取回 | `export-isolated-before.log` 和 `export-extended-before.log` 显示重算清单后仍误收错误资产、漏确认、958 误报正常、损坏 PNG 等 | `export-extended-after.log` 验证 13 类重算摘要的坏包均不得触发清理。脚本按包内快照复核状态、原因、读数与证据，单独通过原 1,184 和 11 例。模板和摘要来自同一份报告，无法独立证明原件来源。Mac 仍需对照可信台账和成片检查。 |
+
+### 待现场验证
+
+按[一页验收单](MAC_FIRST_RUN.md)先做只读预检。企业 SDK 2.2.2-E 建议 OTA 1.25.e005-20261016-150203 或以上，消费版须另核对可安装范围和服务支持。macOS、授权眼镜的型号、系统、API、ABI、SDK 授权、实际按键与休眠、厂商相机写入私有目录、成片、USB 导出及覆盖升级保留原数据均未实测。手机 AK/SK、蓝牙与 P2P、正式签名、真实台账及真实服务也未验证。详见[现场表](SMOKE_TEST.md)。
+
+---
+
+## 历史记录 · 0.2.1 版本代码 3
+
 2026-12-18，在同一仓库的独立工作树、分支 `glass3/0.2.1` 上从 `680088e52dd6357ee2ec03e1391384dd106de1de` 开发。按二轮复核包先在原版复现，核对参考补丁，再分项补测。下面的“通过”限主机。原 0.2.0 的两套交付摘要、23 项审查记录和现场缺口保留在下方。
 
 ## 本地交付与签名（0.2.1）

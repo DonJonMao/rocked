@@ -1,5 +1,20 @@
 # 实施与验证记录
 
+## 2026-12-19 · 0.2.1 版本代码 4
+
+本机证据根目录为 `~/rocked-021-recheck.cEDfcobd/`。对应的源码、测试、运行说明位于同仓库的 `glass3/0.2.1` 分支。参见[本轮验收](../android/GLASS3_ACCEPTANCE.md)和[执行计划](../EXECUTION_PLAN.md)。原始日志、截图、测试数据库材料和安装包均不纳入 Git。
+
+| 内容 | 证据根目录下的文件 |
+|---|---|
+| 独立基线、参考数据和本轮复验 | `base.log`、`base.csv`、`base-jvm.log`、`base-glass.xml`、`final.log`、`final.csv`、`jvm.log` |
+| Android、签名和现场映射替身 | `host-final.log`、`junit-final/`、`sdk.log`、`phone/site-retest.log`、`phone/retest-xml/` |
+| 隔离 API 和 HTTPS | `api/dependencies.log`、`api/typed-*.log`、`api/typed-console/console/server/`、`https-final.log` |
+| Web | `web/npm-ci.log`、`web/final-*.log`、`web/verified-*.txt`、`web/final-{confirm,new,held}.png`。开发和生产截图在工作树 `artifacts/screenshots/glass3-021-1219/` |
+| Web 整单与小屏复检 | `web/full-report.mjs`、`web/full-report.jsonl`、`web/full-report.log`，547 份完成报告共 7,447 步。另见 `web/button-before.log`、`web/compact.log` 与 `web/button-after.log` |
+| 私有交付 | `package.log`、`independent.log`、`old-samples.log`、`verify-Glass*.log`、`pickup.log`。只按[当前验收表](../android/GLASS3_ACCEPTANCE.md)的完整摘要取件 |
+
+## 2026-12-18 · 历史记录
+
 2026-12-18 的 0.2.1 验证结果、环境和复现命令见[执行计划](../EXECUTION_PLAN.md)。安装包、三端基准和未执行项见[Glass 3 验收记录](../android/GLASS3_ACCEPTANCE.md)。本轮开发、生产预览和隔离控制台截图在本机构建工作树的 `artifacts/screenshots/glass3-021/`。
 
 ## 2026-10-28 历史记录

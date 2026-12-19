@@ -1,3 +1,4 @@
+import { isCabinet, validateTemplate } from '../domain/commands';
 import type { Task } from '../domain/types';
 
 /**
@@ -64,8 +65,15 @@ export function toAndroidTaskDispatch(
   task: Task,
   options: { sentAt?: string; messageId?: string } = {},
 ): AndroidTaskDispatchEnvelope {
+  if (task.status === 'needs_review') throw new Error('原单待复查，不能再派单');
   const sentAt = options.sentAt ?? new Date().toISOString();
   const template = task.templateSnapshot;
+  const errors = validateTemplate(template);
+  if (errors.length) throw new Error(errors.join('\n'));
+  // A browser-only rehearsal may have no photo requirement. Android cabinets cannot.
+  if (isCabinet(template) && template.steps.some(step => step.type === 'photo_check' && step.requirements.minPhotos < 1)) {
+    throw new Error('Android 机柜检查项至少需要一张照片。此任务仅供浏览器演练，导出请先修改模板并重新派单。');
+  }
   return {
     type: 'task.dispatch',
     version: 1,

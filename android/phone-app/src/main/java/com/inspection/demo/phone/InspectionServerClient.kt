@@ -45,6 +45,21 @@ internal object InspectionServerClient {
     private val safeId = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     private const val MAX_PHOTO_BYTES = 10L * 1024 * 1024
 
+    private data class UploadPhoto(val id: String, val mime: String, val file: File, val size: Int, val hash: String) {
+        // A metadata POST or previous PUT may take seconds. Send only the exact bytes
+        // verified here, bounded to the size of one preflighted photo.
+        fun verifiedBytes(): ByteArray {
+            require(size in 1..MAX_PHOTO_BYTES.toInt())
+            val bytes = ByteArray(size)
+            file.inputStream().use { input ->
+                java.io.DataInputStream(input).readFully(bytes)
+                require(input.read() == -1)
+            }
+            require(PhotoIntegrity.sha256(bytes) == hash)
+            return bytes
+        }
+    }
+
     private fun reportEndpoint(endpoint: String, enforceHttps: Boolean): String {
         val url = URL(endpoint)
         require(if (enforceHttps) ReportOrigin.issuer(endpoint) != null else ReportOrigin.testLoopback(url)) {
@@ -62,6 +77,7 @@ internal object InspectionServerClient {
         entry: InspectionSyncEntry,
         photoDirectory: File,
         enforceHttps: Boolean = true,
+        sessionActive: () -> Boolean = { true },
     ): ReportUploadResult = withContext(Dispatchers.IO) {
         val base = runCatching { reportEndpoint(endpoint, enforceHttps) }.getOrElse {
             return@withContext ReportUploadResult.PermanentFailure(it.message.orEmpty())
@@ -85,8 +101,9 @@ internal object InspectionServerClient {
                 require(mime in setOf("image/jpeg", "image/png", "image/webp"))
                 val file = localPhoto(photoDirectory, entry.taskId, id, photo.get("sha256").asString, mime).canonicalFile
                 require(file.parentFile == photoDirectory.canonicalFile) { "照片路径无效" }
-                require(file.isFile && file.length() in 1..MAX_PHOTO_BYTES) { "照片文件缺失或超过大小限制：$id" }
-                require(file.length() == photo.get("sizeBytes").asLong) { "照片大小不一致：$id" }
+                val size = file.length()
+                require(file.isFile && size in 1..MAX_PHOTO_BYTES) { "照片文件缺失或超过大小限制：$id" }
+                require(size == photo.get("sizeBytes").asLong) { "照片大小不一致：$id" }
                 val digest = MessageDigest.getInstance("SHA-256")
                 file.inputStream().use { input ->
                     val bytes = ByteArray(8192)
@@ -98,15 +115,24 @@ internal object InspectionServerClient {
                 }
                 val hash = digest.digest().joinToString("") { "%02x".format(it) }
                 require(hash.equals(photo.get("sha256").asString, ignoreCase = true)) { "照片 SHA-256 不一致：$id" }
-                Triple(id, mime, file)
+                UploadPhoto(id, mime, file, size.toInt(), hash)
             }
         }.getOrElse { return@withContext ReportUploadResult.PermanentFailure(it.message ?: "本地照片元数据无效") }
+        // A logout cannot recall a request already sent. Do not start a subsequent
+        // POST or PUT with the revoked session, even if the token was re-entered.
+        val expired = ReportUploadResult.Retry("会话已变化，请重新授权后重试")
+        if (!sessionActive()) return@withContext expired
         val metadata = ReportUploadHttpClient.upload(base, token, entry, enforceHttps)
         if (metadata !is ReportUploadResult.Success) return@withContext metadata
-        for ((id, mime, file) in photos) {
-            val result = request("$base/${entry.taskId}/photos/$id", token, "PUT", mime, file)
+        for (photo in photos) {
+            val bytes = runCatching { photo.verifiedBytes() }.getOrElse {
+                return@withContext ReportUploadResult.PermanentFailure("照片已变更或不可读取：${photo.id}")
+            }
+            if (!sessionActive()) return@withContext expired
+            val result = request("$base/${entry.taskId}/photos/${photo.id}", token, "PUT", photo.mime, bytes)
             if (result.first !is ReportUploadResult.Success) return@withContext result.first
         }
+        if (!sessionActive()) return@withContext expired
         request("$base/${entry.taskId}/finalize", token, "POST").first
     }
 
@@ -133,24 +159,24 @@ internal object InspectionServerClient {
         is ReportUploadResult.PermanentFailure -> result.reason
     }
 
-    private fun request(url: String, token: String, method: String, mime: String? = null, file: File? = null): Pair<ReportUploadResult, String> = runCatching {
+    private fun request(url: String, token: String, method: String, mime: String? = null, bytes: ByteArray? = null): Pair<ReportUploadResult, String> = runCatching {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 10_000
             readTimeout = 30_000
             instanceFollowRedirects = false
             if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
-            if (file != null) {
+            if (bytes != null) {
                 doOutput = true
                 setRequestProperty("Content-Type", mime)
-                setFixedLengthStreamingMode(file.length())
+                setFixedLengthStreamingMode(bytes.size)
             } else if (method == "POST") {
                 doOutput = true
                 setFixedLengthStreamingMode(0)
             }
         }
         try {
-            if (file != null) connection.outputStream.use { output -> file.inputStream().use { it.copyTo(output) } }
+            if (bytes != null) connection.outputStream.use { output -> output.write(bytes) }
             else if (method == "POST") connection.outputStream.close()
             val status = connection.responseCode
             val body = if (method == "GET" && status in 200..299)

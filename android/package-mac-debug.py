@@ -54,7 +54,7 @@ def main():
     shutil.copyfile("MAC_FIRST_RUN.md", root / "README.md")
     (root / "SHA256SUMS").write_text(field.bundle_hashes(root))
     subprocess.run([root / "install-mac.sh", "--cert-sha256", glass[1]["cert"]], check=True)
-    name = f"Glass3-Mac-{field.VERSION}-debug"
+    name = field.MAC_BUNDLE_NAME
     archive = root.parent / (name + ".zip")
     if archive.exists() or Path(str(archive) + ".sha256").exists():
         archive = root.parent / (name + "-" + root.name + ".zip")

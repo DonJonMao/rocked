@@ -311,6 +311,83 @@ class GlassUiTest {
     @Test fun missingPreviousPhotoAtFinalReviewWithoutRestart() = damagedReview(false)
     @Test fun sameNameTamperingBeforeFinalReviewOnRestart() = damagedReview(true)
 
+    @Test fun interruptedKeyCannotConfirmAbortAfterLosingForeground() {
+        val active = store.save(null, prepareLocal())
+        open()
+        press(KeyEvent.KEYCODE_BACK)
+        tap("中止并保留记录")
+        tap("现场条件不允许")
+        find("确认中止")
+        activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        controller.pause().stop().restart().start().resume()
+        activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        settle()
+        assertEquals(active, store.load().single())
+        assertEquals(active, saved)
+        tap("确认中止")
+        assertNull(activity.job)
+        assertEquals("aborted", store.load().single().stopped?.status)
+    }
+
+    @Test fun corruptNeighbourStillAllowsNewPhotoOnIntactActiveJob() {
+        store.save(null, prepareLocal())
+        val broken = File(app.filesDir, "inspections/broken.json").apply { writeText("unreadable") }
+        open()
+        picture()
+        tap("完成本项")
+        assertEquals(2, saved.index)
+        assertTrue(store.damaged(saved).isEmpty())
+        assertEquals("unreadable", broken.readText())
+    }
+
+    @Test fun oldPhotoIdCannotBeClaimedByAnActiveRecheck() {
+        val source = prepareLocal(withPhoto = true)
+        val old = store.save(null, source.submit(source.candidate()))
+        val meta = source.photos.values.single()
+        val original = store.photo(meta).readBytes()
+        store.photo(meta).delete()
+        val review = store.save(old, old.stop("前项损坏", setOf(meta.photoId)))
+        val child = store.save(null, review.recheck())
+        val first = child.copy(draft = Draft(assetCode = child.task.asset.code, confirmed = true))
+        val current = store.save(child, first.submit(first.candidate()))
+        // Even a repeated request identifier must not adopt the original evidence.
+        val token = meta.photoId.removePrefix("photo-")
+        val collision = runCatching {
+            val capturing = store.save(current, current.copy(capture = token))
+            store.photo(meta).writeBytes(original)
+            store.save(capturing, capturing.copy(capture = null, photos = source.photos))
+        }
+        assertTrue("A recheck claimed evidence from the original", collision.isFailure)
+        val jobs = store.load()
+        assertEquals(2, jobs.size)
+        assertEquals(review, jobs.single { !it.active })
+        assertTrue(jobs.single { it.active }.photos.isEmpty())
+    }
+
+    @Test fun latePhotoCannotReplaceAnotherOutstandingCaptureInTheStore() {
+        val item = prepareLocal(withPhoto = true)
+        val pending = store.save(null, item.copy(photos = emptyMap(), capture = uuid()))
+        assertThrows(IllegalArgumentException::class.java) {
+            store.save(pending, pending.copy(capture = null, photos = item.photos))
+        }
+        assertEquals(pending, store.load().single())
+    }
+
+    @Test fun changedPhotoCannotBeLinkedAfterCallbackVerification() {
+        val item = prepareLocal(withPhoto = true)
+        val meta = item.photos.values.single()
+        val pending = store.save(null, item.copy(photos = emptyMap(), capture = meta.photoId.removePrefix("photo-")))
+        val file = store.photo(meta)
+        val original = file.readBytes()
+        file.writeBytes(original.reversedArray())
+        assertThrows(IllegalArgumentException::class.java) {
+            store.save(pending, pending.copy(capture = null, photos = item.photos))
+        }
+        assertEquals(pending, store.load().single())
+        file.writeBytes(original)
+        assertEquals(item.photos, store.save(pending, pending.copy(capture = null, photos = item.photos)).photos)
+    }
+
     @Test fun abortKeepsSnapshotRejectsLateCaptureAndSurvivesWriteFailure() {
         val original = store.save(null, prepareLocal(withPhoto = true))
         open()

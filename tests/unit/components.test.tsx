@@ -180,3 +180,26 @@ describe('uploaded image boundary', () => {
     await expect(validateImage(new NodeBlob(['<svg xmlns="http://www.w3.org/2000/svg"/>'], { type: 'image/png' }) as unknown as Blob)).rejects.toThrow('内容与格式不符');
   });
 });
+
+it('never creates object URLs for plain objects that resemble Blobs', () => {
+  const fake = { type: 'image/png', size: 1234 } as Blob;
+  render(<Photo photo={{ ...photo, blob: fake }} />);
+  expect(URL.createObjectURL).not.toHaveBeenCalled();
+  expect(screen.getByText('照片缺失或损坏')).toBeInTheDocument();
+});
+
+it('never displays or counts an unlinked photo as evidence in the workbench or step detail', () => {
+  const state = assigned();
+  const task = state.tasks[0];
+  task.status = 'completed';
+  task.stepRecords.forEach(record => { record.status = 'completed'; });
+  task.stepRecords[1].photoIds = ['missing'];
+  state.photos = [photo];
+  vi.spyOn(InspectionContext, 'useInspection').mockReturnValue({ state, pending: 0, execute: vi.fn() });
+  render(<App/>);
+  expect(screen.queryByRole('img')).not.toBeInTheDocument();
+  expect(screen.getByTestId('photo-count')).toHaveTextContent('0');
+  fireEvent.click(screen.getByRole('button', { name: '检查柜门与外观 已完成，查看记录' }));
+  expect(screen.queryByRole('img')).not.toBeInTheDocument();
+  expect(screen.getByRole('dialog')).toHaveTextContent('第 2 步 · 照片 1');
+});

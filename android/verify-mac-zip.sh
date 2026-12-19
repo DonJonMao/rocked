@@ -21,6 +21,7 @@ export PATH="$work:$PATH"
 : > "$work/invocations"
 python3 -B - "$archive" "$expected" "$previous" "$pin" <<'PY'
 import field
+import os
 import pathlib
 import stat
 import sys
@@ -29,14 +30,17 @@ import zipfile
 archive, expected, previous, pin = sys.argv[1:]
 if field.digest(pathlib.Path(archive)) != expected:
     sys.exit("ZIP digest mismatch")
-if field.cert(previous) != pin or field.badging(previous)[1:] != ("com.inspection.demo.glass", 2, "0.2.0"):
-    sys.exit("An independently pinned 0.2.0 Glass APK is required")
+_, package, code, version = field.badging(previous)
+if (field.cert(previous) != pin or package != "com.inspection.demo.glass" or
+        (code, version) not in {(2, "0.2.0"), (3, "0.2.1")} or code >= field.VERSION_CODE):
+    sys.exit("An independently pinned previous Glass APK is required")
+(pathlib.Path(os.environ["SMOKE_ROOT"]) / "previous-code").write_text(str(code))
 print("Previous APK SHA-256", field.digest(pathlib.Path(previous)))
 with zipfile.ZipFile(archive) as z:
     names = set(z.namelist())
     if len(names) != len(z.infolist()) or z.testzip() is not None:
         sys.exit("Duplicate or damaged payload")
-    prefix = f"Glass3-Mac-{field.VERSION}-debug/"
+    prefix = field.MAC_BUNDLE_NAME + "/"
     for f in z.infolist():
         path = pathlib.PurePosixPath(f.filename)
         mode = f.external_attr >> 16
@@ -70,7 +74,7 @@ if grep -q ' install ' "$work/invocations"; then exit 1; fi
 cmp "$work/glass" apk/glass-app-debug.apk
 cp "$previous" "$work/glass"
 ./install-mac.sh "${args[@]}" --install | tee "$work/upgrade"
-grep -q '同签名，现有版本代码 2' "$work/upgrade"
+grep -Fxq "同签名，现有版本代码 $(cat "$work/previous-code")" "$work/upgrade"
 cmp "$work/glass" apk/glass-app-debug.apk
 test "$(grep -c ' install ' "$work/invocations")" = 2
 : > "$work/invocations"
@@ -85,10 +89,10 @@ reject() {
 export REAL_AAPT="$(command -v aapt2)"
 cat > "$work/aapt2" <<'PY'
 #!/usr/bin/env python3
-import os, subprocess, sys
+import os, re, subprocess, sys
 raw = subprocess.check_output([os.environ["REAL_AAPT"], *sys.argv[1:]])
 if sys.argv[1:3] == ["dump", "badging"] and sys.argv[3].endswith("/base.apk"):
-    raw = raw.replace(b"versionCode='3'", b"versionCode='999'")
+    raw = re.sub(rb"versionCode='[0-9]+'", b"versionCode='999'", raw, count=1)
 sys.stdout.buffer.write(raw)
 PY
 chmod 700 "$work/aapt2"

@@ -127,6 +127,8 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        // A press that began before sleep or a permission dialog cannot confirm on return.
+        keys.cancelPress()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onPause()
     }
@@ -930,7 +932,7 @@ class MainActivity : Activity() {
             device.takeDetailed(request) { photo, problem ->
                 event {
                     if (request != cameraRequest || !request.matches(job)) {
-                        if (photo != null) disk.execute { store.photo(photo).delete() }
+                        if (photo != null) disk.execute { store.discardUnlinked(photo) }
                         return@event
                     }
                     cameraRequest = null
@@ -941,7 +943,7 @@ class MainActivity : Activity() {
                         val saved = checkNotNull(job)
                         persist(saved.copy(capture = null, photos = saved.photos + (photo.photoId to photo),
                             sending = if (saved.local) saved.sending else saved.sending + photo.photoId), {
-                            disk.execute { store.photo(photo).delete() }
+                            disk.execute { store.discardUnlinked(photo) }
                             render()
                             screen.error("照片关联失败，请检查存储后重拍")
                         }) {
@@ -1057,7 +1059,7 @@ class MainActivity : Activity() {
             Action("确认放弃") {
                 persist(saved.copy(photos = saved.photos - id, sending = saved.sending - id, rejected = saved.rejected - id)) {
                     relay.stop(id)
-                    disk.execute { store.photo(meta).delete() }
+                    disk.execute { store.discardUnlinked(meta) }
                     if (retake) capture(checkNotNull(job)) else render()
                 }
             }

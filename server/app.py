@@ -9,8 +9,8 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 import tempfile
+from typing import Annotated
 import uuid
 import warnings
 
@@ -22,9 +22,12 @@ from PIL import Image, UnidentifiedImageError
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from pydantic import ValidationError
+from pydantic import ValidationError, WrapValidator
 
 from .models import Asset, DispatchRequest, Report, ReportSnapshot, Step, Template
+
+DispatchBody = Annotated[DispatchRequest, WrapValidator(DispatchRequest.decode_for_lookup)]
+ReportBody = Annotated[ReportSnapshot, WrapValidator(ReportSnapshot.decode_for_lookup)]
 
 ROOT = Path(__file__).resolve().parent.parent
 Image.MAX_IMAGE_PIXELS = 40_000_000
@@ -144,7 +147,7 @@ def create_app(settings: Settings | None = None):
                 "assets": [r["payload"] for r in rows if r["kind"] == "asset"], "deviceId": settings.device_id}
 
     @app.post("/api/inspection/tasks")
-    def dispatch(body: DispatchRequest, response: Response, actor=Depends(admin)):
+    def dispatch(body: DispatchBody, response: Response, actor=Depends(admin)):
         if body.deviceId != settings.device_id:
             raise HTTPException(422, "未配置该终端")
         with db() as conn:
@@ -153,10 +156,12 @@ def create_app(settings: Settings | None = None):
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (body.taskId,))
             original = conn.execute("SELECT * FROM tasks WHERE id=%s", (body.taskId,)).fetchone()
             request_data = body.model_dump(mode="json")
-            if original:
-                if original["request"] != request_data:
-                    raise HTTPException(409, "同一任务编号的下发内容不一致")
+            if original and original["request"] == request_data:
                 return original["envelope"]
+            if body._strict_errors:
+                raise HTTPException(422, body._strict_errors)
+            if original:
+                raise HTTPException(409, "同一任务编号的下发内容不一致")
             if conn.execute("SELECT 1 FROM reports WHERE task_id=%s", (body.taskId,)).fetchone():
                 raise HTTPException(409, "任务编号已被离线报告占用")
             if conn.execute("SELECT 1 FROM tasks WHERE device_id=%s AND status <> 'completed'", (body.deviceId,)).fetchone():
@@ -178,8 +183,7 @@ def create_app(settings: Settings | None = None):
             # Validate new assignments only. Retries and old snapshots retain the original payload.
             if not body.assignee.name.strip():
                 raise HTTPException(422, "请填写执行人姓名")
-            if body.schedule and (body.schedule.shift not in {"白班", "夜班"} or
-                                  not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", body.schedule.timeSlot)):
+            if body.schedule and not body.schedule.valid_slot_and_shift():
                 raise HTTPException(422, "请选择白班或夜班并填写 HH:mm 巡检时段")
             payload = {"template": template.model_dump(mode="json", exclude_none=True), "asset": asset.model_dump(),
                        "assignee": body.assignee.model_dump(), "steps": steps}
@@ -242,10 +246,6 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(422, "设备范围与模板目录不符")
         if template["timeSlots"] != source.get("timeSlots", []):
             raise HTTPException(422, "巡检时段与模板目录不符")
-        schedule = data.get("schedule")
-        if schedule and (schedule.get("shift") not in {"白班", "夜班"}
-                         or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", schedule["timeSlot"])):
-            raise HTTPException(422, "班次或巡检时间无效")
         original = {step["id"]: Step.model_validate(step) for step in source["steps"]}
         issued = [Step.model_validate(s["step"]) for s in data["steps"]]
         revised = template["version"] > source["version"]
@@ -279,7 +279,7 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(409, "报告与服务器下发的任务快照不一致")
 
     @app.post("/api/inspection/reports")
-    def receive_report(body: ReportSnapshot, response: Response, idempotency_key: str = Header(default=""), actor=Depends(device)):
+    def receive_report(body: ReportBody, response: Response, idempotency_key: str = Header(default=""), actor=Depends(device)):
         if idempotency_key != body.taskId:
             raise HTTPException(422, "Idempotency-Key 必须等于 taskId")
         data = body.model_dump(mode="json", exclude_none=True)
@@ -287,10 +287,12 @@ def create_app(settings: Settings | None = None):
         with db() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (body.taskId,))
             previous = conn.execute("SELECT * FROM reports WHERE task_id=%s", (body.taskId,)).fetchone()
-            if previous:
-                if previous["device_id"] != actor or previous["digest"] != digest:
-                    raise HTTPException(409, "同一任务编号已收到不同报告")
+            if previous and previous["device_id"] == actor and previous["digest"] == digest:
                 return receipt(conn, body.taskId)
+            if body._strict_errors:
+                raise HTTPException(422, body._strict_errors)
+            if previous:
+                raise HTTPException(409, "同一任务编号已收到不同报告")
             # A matching receipt was already validated on its original server version.
             # Enforce current evidence rules on every new insertion, including file imports.
             check_dispatch_snapshot(conn, data, actor, first_receipt=True)

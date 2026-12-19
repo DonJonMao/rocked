@@ -185,3 +185,33 @@ describe('IndexedDB command transactions and reload recovery', () => {
     expect(retried.events).toHaveLength(0);
   });
 });
+
+it('commits both reinspection records and their audit entries atomically across tabs', async () => {
+  const first = setup();
+  const other = setup(first.name);
+  const state = await atPhotoStep(first.service);
+  const evidence = photo(state);
+  const taskId = evidence.taskId;
+  await first.service.execute(command({ type: 'addPhoto', taskId, expectedStepId: evidence.stepId, photo: evidence }));
+  await first.service.execute(command({ type: 'complete', taskId, expectedStepId: evidence.stepId, draft: { result: 'normal' } }));
+  const damaged = await first.repository.mutate(prev => ({ ...prev, photos: [] }));
+  const request = command({ type: 'reinspect', taskId, expectedStepId: damaged.tasks[0].currentStepId,
+    expectedRevision: damaged.tasks[0].revision, confirmed: true });
+  const put = IDBObjectStore.prototype.put;
+  const fail = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args) {
+    if (this.name === 'events') throw new DOMException('full', 'QuotaExceededError');
+    return put.apply(this, args);
+  });
+  await expect(first.service.execute(request)).rejects.toThrow('保存失败');
+  fail.mockRestore();
+  expect(await other.service.init()).toEqual(damaged);
+  const results = await Promise.allSettled([first.service.execute(request), other.service.execute({ ...request, commandId: 'late-retry' })]);
+  expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+  const stored = await setup(first.name).service.init();
+  expect(stored.tasks).toHaveLength(2);
+  const [held, fresh] = stored.tasks;
+  expect(held.status).toBe('needs_review');
+  expect(fresh.reinspectionOf).toBe(held.id);
+  expect(stored.events.slice(-2).map(e => e.taskId)).toEqual([held.id, fresh.id]);
+  expect(stored.events.some(e => e.type === 'completed')).toBe(false);
+});

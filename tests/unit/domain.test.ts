@@ -256,3 +256,126 @@ describe('templates, history, reporting and reset', () => {
     expect(validateStep(task, step, record)).toContain('请先完成前面的全部步骤');
   });
 });
+
+describe('stored evidence and final review', () => {
+  it('never treats non-boolean confirmation as an explicit check', () => {
+    const state = started();
+    const draft = { assetCode: 'ASSET-A03', confirmed: 'false' as unknown as boolean };
+    expect(() => run(state, { type: 'complete', ...current(state), draft })).toThrow('确认');
+    taskOf(state).stepRecords[0].draft = draft;
+    expect(() => run(state, { type: 'complete', ...current(state) })).toThrow('确认');
+  });
+
+  it.each(['missing', 'empty', 'wrong-step', 'repeated'])('refuses %s photo evidence from step 2 at final review', kind => {
+    const review = finishCheck(finishCheck(finishCheck(photoStep())));
+    const damaged = structuredClone(review);
+    if (kind === 'missing') damaged.photos.shift();
+    if (kind === 'empty') damaged.photos[0].blob = new NodeBlob([], { type: 'image/png' }) as unknown as Blob;
+    if (kind === 'wrong-step') damaged.photos[0].stepId = 'check-indicators';
+    if (kind === 'repeated') taskOf(damaged).stepRecords[1].photoIds.push(damaged.photos[0].id);
+    const command = { type: 'complete' as const, ...current(review), draft: { confirmed: true } };
+    expect(() => run(damaged, command)).toThrow(/第 2 步.*照片/);
+    expect(taskOf(damaged).status).toBe('running');
+    expect(damaged.events.some(e => e.type === 'completed')).toBe(false);
+    expect(taskOf(run(review, command)).status).toBe('completed');
+  });
+
+  it('does not export a completed report with missing original evidence', () => {
+    const state = finishTask(photoStep());
+    const damaged = { ...state, photos: state.photos.slice(1) };
+    expect(() => exportRecord(damaged, taskOf(damaged))).toThrow(/第 2 步.*照片/);
+    expect(exportRecord(state, taskOf(state)).photos).toHaveLength(3);
+  });
+});
+
+it('removing a broken current reference must not delete the earlier step’s own photo', () => {
+  const state = finishCheck(photoStep());
+  const earlier = state.photos[0];
+  taskOf(state).stepRecords[2].photoIds.push(earlier.id);
+  const next = run(state, { type: 'deletePhoto', ...current(state), photoId: earlier.id });
+  expect(next.photos).toEqual([earlier]);
+  expect(taskOf(next).stepRecords[1].photoIds).toEqual([earlier.id]);
+  expect(taskOf(next).stepRecords[2].photoIds).toEqual([]);
+});
+
+it('keeps an orphan row local without exporting it as an inspection photo', () => {
+  const state = finishTask(photoStep());
+  const orphan = { ...state.photos[0], id: 'unreferenced' };
+  const recovered = { ...state, photos: [...state.photos, orphan] };
+  expect(exportRecord(recovered, taskOf(recovered)).photos.map(p => p.id)).toEqual(state.photos.map(p => p.id));
+  expect(recovered.photos).toContain(orphan);
+});
+
+describe('manual reinspection of damaged records', () => {
+  it('preserves the original and creates an independent assignment even after edits to the current template', () => {
+    const state = finishCheck(finishCheck(photoStep(), true));
+    state.photos.shift();
+    const original = taskOf(state);
+    original.stepRecords[3].draft = { note: '当前草稿' };
+    state.template.steps[1].title = '新模板';
+    const request = command({ type: 'reinspect', ...current(state), expectedRevision: original.revision, confirmed: true });
+    const next = applyCommand(state, request, now);
+    expect(next.tasks).toHaveLength(2);
+    const [held, fresh] = next.tasks;
+    expect(held).toMatchObject({ id: original.id, status: 'needs_review', stepRecords: original.stepRecords,
+      review: { at: now, reason: expect.stringContaining('第 2 步'), replacementId: fresh.id } });
+    expect(held.completedAt).toBeUndefined();
+    expect(taskOf(state).status).toBe('running');
+    expect(next.photos).toEqual(state.photos);
+    expect(() => exportRecord(next, held)).toThrow('待复查');
+    expect(() => run(next, { type: 'draft', ...current(state), draft: { note: '修改原单' } })).toThrow();
+    expect(fresh.id).not.toEqual(held.id);
+    expect(fresh).toMatchObject({ status: 'assigned', reinspectionOf: held.id, templateSnapshot: original.templateSnapshot,
+      assetSnapshot: original.assetSnapshot, assigneeSnapshot: original.assigneeSnapshot, currentStepId: 'verify-asset' });
+    expect(fresh.templateSnapshot).not.toBe(held.templateSnapshot);
+    expect(fresh.stepRecords.every(r => !Object.keys(r.draft).length && !r.photoIds.length && !r.confirmedAt)).toBe(true);
+    expect(next.events.some(e => e.type === 'completed')).toBe(false);
+    expect(applyCommand(next, request, now)).toBe(next);
+    const running = run(next, { type: 'start', taskId: fresh.id });
+    expect(() => run(running, { type: 'complete', ...current(running) })).toThrow('资产码');
+    const verified = run(running, { type: 'complete', ...current(running), draft: { assetCode: 'ASSET-A03', confirmed: true } });
+    expect(() => run(verified, { type: 'complete', ...current(verified), draft: { result: 'normal' } })).toThrow('至少 1 张照片');
+    const done = finishTask(verified);
+    expect(run(done, { type: 'dispatch', assetId: 'asset-a03', assigneeId: 'worker-zhang' }).tasks).toHaveLength(3);
+  });
+
+  it('refuses a healthy task, a broken current photo, outdated confirmation and an unconfirmed request', () => {
+    const state = addPhoto(finishCheck(photoStep()));
+    const request = { type: 'reinspect' as const, ...current(state), expectedRevision: taskOf(state).revision, confirmed: true };
+    expect(() => run(state, request)).toThrow('已提交');
+    state.photos.pop();
+    expect(() => run(state, request)).toThrow('已提交');
+    state.photos.shift();
+    expect(() => run(state, { ...request, confirmed: false })).toThrow('确认');
+    expect(() => run(state, { ...request, expectedRevision: -1 })).toThrow('过期');
+    expect(() => run(run(state, { type: 'pause', taskId: request.taskId }), request)).toThrow();
+  });
+});
+
+it('does not reuse the id of a missing original for another capture', () => {
+  const state = finishCheck(photoStep());
+  const missingId = state.photos.shift()!.id;
+  expect(() => run(state, { type: 'addPhoto', ...current(state), photo: { ...photo(state), id: missingId } })).toThrow('图片编号');
+});
+
+it('requires fresh checks and omits the earlier engineer on a scheduled reinspection', () => {
+  const schedule = { date: '2026-12-18', time: '10:00', shift: '白班' as const, engineer: '原值班员' };
+  let state = run(createInitialState(), { type: 'dispatch', templateId: 'diesel', assetId: 'diesel-west', assigneeId: 'worker-zhang', schedule });
+  state = run(state, { type: 'start', taskId: taskOf(state).id });
+  state = run(state, { type: 'complete', ...current(state), draft: { confirmed: true, assetCode: taskOf(state).assetSnapshot.code } });
+  state = run(addPhoto(state), { type: 'complete', ...current(state), draft: { result: 'normal', readings: { 'value-1': '自动' } } });
+  state.photos.shift();
+  const next = run(state, { type: 'reinspect', ...current(state), expectedRevision: taskOf(state).revision, confirmed: true });
+  expect(next.tasks[0].schedule).toEqual(schedule);
+  expect(next.tasks[1].schedule).toEqual({ date: schedule.date, time: schedule.time, shift: schedule.shift });
+  expect(next.tasks[1].stepRecords[1].draft).toEqual({});
+});
+
+it('refuses fake Blobs in new captures and when reviewing stored photos', () => {
+  const state = photoStep();
+  const fake = { size: 1234, type: 'image/png' } as Blob;
+  expect(() => run(state, { type: 'addPhoto', ...current(state), photo: { ...photo(state), blob: fake } })).toThrow('图片');
+  const review = finishCheck(finishCheck(finishCheck(state)));
+  review.photos[0].blob = fake;
+  expect(() => run(review, { type: 'complete', ...current(review), draft: { confirmed: true } })).toThrow('第 2 步');
+});

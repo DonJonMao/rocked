@@ -108,7 +108,7 @@ class InspectionHttpsLoopbackTest {
         }
     }
 
-    private fun readRequest(socket: Socket): Triple<String, Map<String, String>, ByteArray> {
+    internal fun readRequest(socket: Socket): Triple<String, Map<String, String>, ByteArray> {
         socket.soTimeout = 5_000
         val input = socket.getInputStream()
         val header = ByteArrayOutputStream()
@@ -131,7 +131,7 @@ class InspectionHttpsLoopbackTest {
         return Triple(method + " " + path.removePrefix("/api/inspection/"), headers, body)
     }
 
-    private fun context(directory: File): SSLContext {
+    internal fun context(directory: File): SSLContext {
         val file = File(directory, "fixture.p12")
         val password = UUID.randomUUID().toString()
         val keytool = File(System.getProperty("java.home"), "bin/keytool")

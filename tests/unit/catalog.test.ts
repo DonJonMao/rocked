@@ -129,3 +129,34 @@ describe('PDF catalog and execution', () => {
     expect(edited.tasks[0].templateSnapshot.name).toBe('冷水机组巡检');
   });
 });
+
+describe('cross-platform dispatch validity', () => {
+  it('does not dispatch year zero, even though JavaScript Date accepts it', () => {
+    expect(() => applyCommand(createInitialState(), {
+      type: 'dispatch', commandId: 'year-zero', templateId: 'chiller', assetId: 'chiller-1',
+      assigneeId: 'worker-zhang', schedule: { ...schedule, date: '0000-01-01' },
+    })).toThrow('巡检日期');
+  });
+
+  it('rejects a duty engineer on sheets without that column', () => {
+    const state = createInitialState();
+    const sheet = state.templates.find(t => t.source?.page === 2)!;
+    expect(() => applyCommand(state, {
+      type: 'dispatch', commandId: 'wrong-sheet', templateId: sheet.id, assetId: sheet.assetIds![0],
+      assigneeId: 'worker-zhang', schedule: { ...schedule, time: sheet.timeSlots![0], engineer: '值班员' },
+    })).toThrow('值班工程师');
+  });
+
+  it('refuses to save a blank instruction that Android cannot import', () => {
+    const state = createInitialState();
+    state.template.steps[1].instruction = '   ';
+    expect(() => applyCommand(state, { type: 'saveTemplate', commandId: 'blank', template: state.template })).toThrow('操作说明');
+  });
+
+  it('refuses readings on fixed steps and category overrides on cabinets', () => {
+    const template = createInitialState().template;
+    template.steps[0].fields = [{ id: 'unreachable', kind: 'number', label: '隐藏字段' }];
+    expect(validateTemplate(template).join(' ')).toContain('读数');
+    expect(validateTemplate({ ...createInitialState().template, category: '暖通' }).join(' ')).toContain('机柜');
+  });
+});

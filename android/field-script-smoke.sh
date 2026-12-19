@@ -92,12 +92,12 @@ if [[ -z "$REAL_AAPT" ]]; then
 fi
 cat >"$work/aapt2" <<'PY'
 #!/usr/bin/env python3
-import os, subprocess, sys
+import os, re, subprocess, sys
 data=subprocess.check_output([os.environ['REAL_AAPT'],*sys.argv[1:]])
 if sys.argv[1:3] == ['dump','resources']:
     data=data.replace(b'PAIRING_UNCONFIGURED',b'PAIRING_CONFIGURED')
 if sys.argv[1:3] == ['dump','badging'] and os.environ.get('SCENARIO') == 'downgrade' and sys.argv[3].endswith('/base.apk'):
-    data=data.replace(b"versionCode='3'", b"versionCode='999'")
+    data=re.sub(rb"versionCode='[0-9]+'", b"versionCode='999'", data, count=1)
 sys.stdout.buffer.write(data)
 PY
 chmod +x "$work/aapt2"

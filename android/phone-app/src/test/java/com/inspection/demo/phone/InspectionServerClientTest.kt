@@ -26,6 +26,7 @@ class InspectionServerClientTest {
     private var failurePath = ""
     private var failureStatus = 500
     private var receivedPhoto: ByteArray? = null
+    @Volatile private var onReport: () -> Unit = {}
 
     @Before fun setUp() {
         requests.clear()
@@ -68,6 +69,7 @@ class InspectionServerClientTest {
         }
         requests.add("$method $path")
         if (method == "PUT") receivedPhoto = bodyBytes
+        if (path == "/api/inspection/reports") onReport()
         val validAuth = headers["authorization"] == "Bearer device-token"
         val validKey = path != "/api/inspection/reports" || headers["idempotency-key"] == "task-1"
         val status = if (!validAuth || !validKey) 401 else if (path == failurePath) failureStatus else 200
@@ -125,6 +127,16 @@ class InspectionServerClientTest {
         File(directory, "photo-1.png").delete()
         assertTrue(upload() is ReportUploadResult.PermanentFailure)
         assertTrue(requests.isEmpty())
+    }
+
+    @Test fun replacingPhotoAfterMetadataMustNeverUploadUnverifiedBytes() = runBlocking {
+        // Replace with same-length bytes during the network round trip, after the preflight hash.
+        val original = File(directory, "photo-1.png")
+        onReport = { original.writeBytes(byteArrayOf(4, 3, 2, 1)) }
+        val result = upload()
+        assertNull("Unverified bytes reached the server", receivedPhoto)
+        assertEquals(listOf("POST /api/inspection/reports"), requests.toList())
+        assertTrue(result is ReportUploadResult.PermanentFailure)
     }
 
     @Test fun productionRequiresHttpsAndDoesNotFollowRedirects() = runBlocking {

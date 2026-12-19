@@ -237,6 +237,9 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
             check(current?.id == taskId || known.status == "completed")
             return@mutate CompletionResult(true, readOnly = known.status == "completed", existing = true)
         }
+        if (issuer != null && payload.steps.any { it.requirements.minPhotos > SERVER_PHOTOS_PER_STEP }) {
+            return@mutate CompletionResult(false, "服务器每项最多归档 $SERVER_PHOTOS_PER_STEP 张照片，请核对必拍数量")
+        }
         if (issuer != null || payload.demo == false) {
             val issues = catalog.validateImportedTask(payload)
             if (issues.isNotEmpty()) return@mutate CompletionResult(false, issues.joinToString("；"))
@@ -274,8 +277,15 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
             return@mutate CompletionResult(true, terminal = terminal)
         }
         check(snapshot == current)
-        val errors = TaskGuard.validateStepCompletion(snapshot.task, completion, snapshot.completedStepIds, snapshot.photoMetadata)
+        val task = snapshot.task
+        val errors = TaskGuard.validateStepCompletion(task, completion, snapshot.completedStepIds, snapshot.photoMetadata)
         if (errors.isNotEmpty()) return@mutate CompletionResult(false, errors.joinToString("；"))
+        // Count only selected references. Old snapshots whose required minimum exceeds
+        // v1 cannot satisfy both limits, so let them retain their original local workflow.
+        if (snapshot.issuer != null && completion.photoIds.size > SERVER_PHOTOS_PER_STEP &&
+            task.steps[completion.revision - 1].requirements.minPhotos <= SERVER_PHOTOS_PER_STEP) {
+            return@mutate CompletionResult(false, "服务器每项最多归档 $SERVER_PHOTOS_PER_STEP 张照片，请移除多余照片再提交")
+        }
         snapshot.verifyPhotos(completion.photoIds)
         persist(snapshot.copy(
             completedStepIds = snapshot.completedStepIds + id,
@@ -375,6 +385,7 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
     }
 
     private companion object {
+        const val SERVER_PHOTOS_PER_STEP = 30
         const val MAX_ROW_BYTES = 1_900_000
         fun iso(ms: Long) = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).format(Date(ms))
     }

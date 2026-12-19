@@ -303,3 +303,172 @@ def test_old_unscoped_cabinet_import_still_verifies_registered_asset_and_evidenc
         assert upload(client, report['taskId'], pid, content).status_code == 200
     assert client.post('/api/inspection/reports/legacy-cabinet/finalize', headers=DEVICE).json()['state'] == 'complete'
     assert submit(client, report).json()['state'] == 'complete'
+
+
+@pytest.mark.parametrize('tid', ['demo-cabinet', 'template-cabinet-inspection'])
+def test_import_cabinet_photo_floor_applies_to_added_steps_and_old_alias(client, tid):
+    report, photos = make_report(dispatch(client)[0])
+    report['taskId'] = 'offline-cabinet'
+    report['template']['id'] = tid
+    report['template']['version'] += 1
+    row = report['steps'][1]
+    row['step']['id'] = row['completion']['expectedStepId'] = 'custom-check'
+    row['step']['requirements']['minPhotos'] = 0
+    saved = row['photos']
+    row['photos'] = []
+    row['completion']['photoIds'] = []
+    response = submit(client, report)
+    assert response.status_code == 422, response.text
+    assert '机柜' in response.text
+    assert client.get('/api/inspection/reports', headers=ADMIN).json() == []
+    # An edited cabinet with all evidence remains a valid offline submission.
+    saved[0]['stepId'] = 'custom-check'
+    row['step']['requirements']['minPhotos'] = 1
+    row['photos'] = saved
+    row['completion']['photoIds'] = [saved[0]['photoId']]
+    assert submit(client, report).status_code == 201
+    for pid, binary in photos.items():
+        assert upload(client, report['taskId'], pid, binary).status_code == 200
+    assert client.post('/api/inspection/reports/offline-cabinet/finalize', headers=DEVICE).json()['state'] == 'complete'
+
+
+@pytest.mark.parametrize('index,confirmed', [(0, 'yes'), (-1, 1)])
+def test_confirmed_must_be_explicit_json_boolean(client, index, confirmed):
+    report = building_report(client, 'diesel')
+    report['steps'][index]['completion']['confirmed'] = confirmed
+    assert_rejected(client, report, 'confirmed')
+    report['steps'][index]['completion']['confirmed'] = True
+    assert_archived(client, report)
+
+
+@pytest.mark.parametrize('mutation,reason', [
+    ('assignee', '执行人'), ('template', '模板名称'), ('asset', '设备'), ('location', '设备'),
+    ('title', '步骤'), ('instruction', '步骤'), ('duplicate-asset', '设备编号'),
+    ('duplicate-slot', '时段'), ('bad-time', '时段'), ('bad-shift', '班次'),
+    ('first-field', '读数'), ('last-field', '读数'), ('duplicate-field', '字段'),
+    ('blank-field', '字段'), ('numeric-options', '选项'), ('duplicate-options', '选项'),
+    ('invalid-expected', '选项'), ('empty-range', '范围'), ('inverted-range', '范围'),
+    ('missing-bound', '范围'), ('select-bounds', '范围'),
+])
+def test_independent_v1_snapshot_cannot_bypass_dispatch_guards(client, mutation, reason):
+    report = building_report(client, 'chiller')
+    report['taskId'] = 'independent-v1'
+    report['template'] = {'id': 'independent', 'version': 1, 'name': '独立模板'}
+    row = report['steps'][3]
+    field = row['step']['fields'][0]
+    if mutation in {'template', 'asset', 'assignee'}:
+        report[mutation]['name'] = ' \u3000 '
+    elif mutation == 'location':
+        report['asset']['location'] = ' '
+    elif mutation in {'title', 'instruction'}:
+        row['step'][mutation] = ' '
+    elif mutation == 'duplicate-asset':
+        report['template']['assetIds'] = [report['asset']['id']] * 2
+    elif mutation == 'duplicate-slot':
+        report['template']['timeSlots'] = [report['schedule']['timeSlot']] * 2
+    elif mutation == 'bad-time':
+        report['schedule']['timeSlot'] = '29:00'
+    elif mutation == 'bad-shift':
+        report['schedule']['shift'] = '随意'
+    elif mutation in {'first-field', 'last-field'}:
+        step = report['steps'][0 if mutation == 'first-field' else -1]
+        step['step']['fields'] = [field]
+        step['completion']['readings'] = row['completion']['readings']
+    elif mutation == 'duplicate-field':
+        row['step']['fields'].append(field.copy())
+    elif mutation == 'blank-field':
+        field['label'] = ' '
+    elif mutation == 'numeric-options':
+        field['options'] = ['额外选项']
+    elif mutation in {'duplicate-options', 'invalid-expected', 'select-bounds'}:
+        field.update(kind='select', options=['有效'], min=None, max=None, maxExclusive=False)
+        row['completion']['readings'][field['id']] = '有效'
+        if mutation == 'duplicate-options':
+            field['options'].append('有效')
+        elif mutation == 'invalid-expected':
+            field['expected'] = '不在选项内'
+            row['completion'].update(result='abnormal', note='记录异常仍需合法字段')
+            report['flaggedStepCount'] = 1
+        else:
+            field['min'] = 0
+    else:
+        row['completion'].update(result='abnormal', note='记录异常仍需合法范围')
+        report['flaggedStepCount'] = 1
+        if mutation == 'empty-range':
+            field.update(min=958, max=958, maxExclusive=True)
+        elif mutation == 'inverted-range':
+            field.update(min=959, max=958)
+        elif mutation == 'missing-bound':
+            field.update(max=None, maxExclusive=True)
+    result = submit(client, report)
+    assert result.status_code == 422, result.text
+    assert reason in result.text, result.text
+    assert client.get('/api/inspection/reports', headers=ADMIN).json() == []
+
+
+@pytest.mark.parametrize('date', [0, '2026-12-19T00:00:00'])
+def test_dispatch_requires_calendar_date_instead_of_timestamp(client, date):
+    body = {'taskId': 'invalid-date', 'templateId': 'template-cabinet-inspection', 'assetId': 'asset-a03',
+            'assignee': {'id': 'worker', 'name': '模拟巡检员'},
+            'schedule': {'date': date, 'timeSlot': '09:00', 'shift': '白班'}}
+    bad = client.post('/api/inspection/tasks', json=body, headers=ADMIN)
+    assert bad.status_code == 422, bad.text
+    assert client.get('/api/inspection/tasks/next', headers=DEVICE).status_code == 204
+    body['schedule']['date'] = '2026-12-19'
+    assert client.post('/api/inspection/tasks', json=body, headers=ADMIN).status_code == 201
+
+
+@pytest.mark.parametrize('mutation', ['asset-confirm', 'review-confirm', 'timestamp'])
+def test_pre_upgrade_coerced_report_only_replays_the_stored_receipt(context, mutation):
+    client, settings = context
+    raw = building_report(client, 'chiller')
+    # The prior service normalized the wire values before storing and hashing.
+    prior = Report.model_validate(raw).model_dump(mode='json', exclude_none=True)
+    if mutation == 'asset-confirm':
+        raw['steps'][0]['completion']['confirmed'] = 'yes'
+    elif mutation == 'review-confirm':
+        raw['steps'][-1]['completion']['confirmed'] = 1
+    else:
+        raw['schedule']['date'] += 'T00:00:00'
+    assert submit(client, raw).status_code == 422
+    digest = hashlib.sha256(canonical(prior)).hexdigest()
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute('INSERT INTO reports(task_id,device_id,payload,digest) VALUES(%s,%s,%s,%s)',
+                     (raw['taskId'], settings.device_id, Jsonb(prior), digest))
+    url = '/api/inspection/reports/' + raw['taskId']
+    before = client.get(url, headers=ADMIN).json()
+    replay = submit(client, raw)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == submit(client, prior).json()
+    assert client.post('/api/inspection/reports', json=raw, headers={**DEVICE, 'Idempotency-Key': 'other'}).status_code == 422
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute("UPDATE reports SET device_id='other' WHERE task_id=%s", (raw['taskId'],))
+    assert submit(client, raw).status_code == 422
+    with psycopg.connect(settings.database_url) as conn:
+        conn.execute('UPDATE reports SET device_id=%s WHERE task_id=%s', (settings.device_id, raw['taskId']))
+    raw['steps'][1]['completion']['note'] = '修改后的内容'
+    assert submit(client, raw).status_code == 422
+    assert client.get(url, headers=ADMIN).json() == before
+
+
+def test_pre_upgrade_timestamp_dispatch_only_replays_the_original_task(client):
+    schedule = {'date': '2026-12-19', 'timeSlot': '09:00', 'shift': '白班'}
+    envelope, body = dispatch(client, schedule=schedule)
+    body['schedule']['date'] += 'T00:00:00'
+    retry = client.post('/api/inspection/tasks', json=body, headers=ADMIN)
+    assert retry.status_code == 200 and retry.json() == envelope
+    body['assignee']['name'] = '另一人'
+    assert client.post('/api/inspection/tasks', json=body, headers=ADMIN).status_code == 422
+    assert client.get('/api/inspection/tasks/next', headers=DEVICE).json() == envelope
+
+
+def test_openapi_preserves_typed_wire_models_for_idempotent_requests(client):
+    spec = client.get('/api/openapi.json', headers=ADMIN).json()
+    models = spec['components']['schemas']
+    for endpoint, model in [('tasks', 'DispatchRequest'), ('reports', 'ReportSnapshot')]:
+        post = spec['paths'][f'/api/inspection/{endpoint}']['post']
+        body = post['requestBody']['content']['application/json']['schema']
+        assert body['$ref'] == f'#/components/schemas/{model}'
+        assert 'taskId' in models[model]['required']
+    assert models['Completion']['properties']['confirmed']['type'] == 'boolean'
+    assert models['Schedule']['properties']['date']['format'] == 'date'

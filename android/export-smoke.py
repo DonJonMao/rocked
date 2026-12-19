@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Local round trip for the actual archive emitted by GlassUiTest. No real adb."""
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,9 @@ NAME = 'Glass3-abcdef012345.zip'
 
 class ExportSmoke(unittest.TestCase):
     def setUp(self):
+        self.new_device()
+
+    def new_device(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -75,6 +80,104 @@ else: sys.exit(1)
         (self.root / NAME).write_bytes(b'keep')
         self.invoke(False)
         self.assertEqual((self.root / NAME).read_bytes(), b'keep')
+
+    def test_inconsistent_report_cannot_authorize_cleanup_even_with_fresh_hashes(self):
+        for kind in ('asset', 'unchecked', 'wrong-order', 'bad-summary', 'self-reference', 'dimensions', 'fake-image',
+                     'wrong-owner', 'missing-result', 'unconfirmed-step', 'no-reason', 'normal-958', 'png-crc'):
+            with self.subTest(kind=kind):
+                self.new_device()
+                with zipfile.ZipFile(BUNDLE) as z:
+                    files = {key: z.read(key) for key in z.namelist()}
+                report = json.loads(files['report.json'])
+                manifest = json.loads(files['manifest.json'])
+                done = report['steps'][3]['completion']
+                if kind == 'asset':
+                    report['steps'][0]['completion']['assetCode'] = 'unrelated'
+                elif kind == 'wrong-owner':
+                    report['asset']['id'] = 'outside-this-template'
+                elif kind == 'missing-result':
+                    del report['steps'][1]['completion']['result']
+                elif kind == 'unconfirmed-step':
+                    done['confirmed'] = False
+                elif kind == 'no-reason':
+                    del done['note']
+                elif kind == 'normal-958':
+                    done['result'] = 'normal'
+                    del done['note'], done['faultTime']
+                    report['abnormalStepCount'] = report['flaggedStepCount'] = 0
+                elif kind == 'unchecked':
+                    report['steps'][-1]['completion']['confirmed'] = 'false'
+                elif kind == 'wrong-order':
+                    report['steps'][1]['step']['type'] = 'review_submit'
+                elif kind == 'bad-summary':
+                    report['flaggedStepCount'] += 1
+                elif kind == 'dimensions':
+                    report['steps'][3]['photos'][0]['width'] += 1
+                elif kind == 'self-reference':
+                    report['recheckOf'] = report['taskId']
+                else:
+                    image = 'photos/4-1.png'
+                    if kind == 'png-crc':
+                        data = bytearray(files[image])
+                        data[data.index(b'IDAT') + 4] ^= 1
+                        files[image] = bytes(data)
+                    else:
+                        files[image] = b'X' * len(files[image])
+                    digest = hashlib.sha256(files[image]).hexdigest()
+                    report['steps'][3]['photos'][0]['sha256'] = digest
+                    manifest['photos'][0]['sha256'] = digest
+                files['report.json'] = json.dumps(report).encode()
+                manifest['reportSha256'] = hashlib.sha256(files['report.json']).hexdigest()
+                files['manifest.json'] = json.dumps(manifest).encode()
+                with zipfile.ZipFile(self.remote, 'w') as z:
+                    for key, body in files.items():
+                        z.writestr(key, body)
+                self.invoke(False)
+                self.assertFalse((self.root / NAME).exists())
+                self.assertFalse((self.root / NAME[:-4]).exists())
+
+    def test_offline_validator_matches_catalog_and_separate_edges(self):
+        # Exercise the exact script selected by --bundle-root, even without a Python venv on the Mac.
+        check_report = runpy.run_path(str(SCRIPT))['check_report']
+        catalog = json.loads((HERE.parent / 'seed/building4-catalog.json').read_bytes())
+        raw = gzip.decompress((HERE / 'protocol/src/test/resources/Glass3_Building4_Cases.json.gz').read_bytes())
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), 'c678b3b909d3bb5d6e7175318cb083af6896e648ab3dbbb6bf9d2d497fc3136b')
+        cases = json.loads(raw)['cases']
+        templates = {t['id']: t for t in catalog['templates']}
+        assets = {a['id']: a for a in catalog['assets']}
+        normal = {(c['templateId'], c['stepId']): c for c in cases if c['kind'] == 'normal'}
+
+        def validate(case):
+            template = templates[case['templateId']].copy()
+            asset = assets[template['assetIds'][0]]
+            rows = []
+            for step in template.pop('steps'):
+                done = dict(confirmed=True, readings={}, photoIds=[], revision=len(rows) + 1, expectedStepId=step['id'])
+                if step['type'] == 'asset_check':
+                    done['assetCode'] = asset['code']
+                if step['type'] == 'photo_check':
+                    data = case if step['id'] == case['stepId'] else normal[template['id'], step['id']]
+                    done.update({k: data[k] for k in ('result', 'note', 'readings', 'faultTime') if k in data})
+                rows.append(dict(step=step, completion=done, photos=[]))
+            report = dict(status='completed', taskId=case['id'], template=template, asset=asset, steps=rows,
+                          totalStepCount=len(rows), completedStepCount=len(rows), flaggedStepCount=int(case['result'] != 'normal'))
+            if case['expectedAccepted']:
+                check_report(report)
+            else:
+                with self.assertRaises(ValueError, msg=case['id']):
+                    check_report(report)
+
+        for case in cases:
+            validate(case)
+        edges = json.loads((HERE.parent / 'tests/fixtures/Glass3_Edges.json').read_bytes())
+        for edge in edges:
+            tid = next(t for t, step in normal if step == edge['stepId'])
+            readings = {'value-1': edge['value']}
+            if edge.get('extra'):
+                readings['undocumented'] = 'x'
+            validate(dict(edge, templateId=tid, readings=readings, result=edge.get('result', 'normal'),
+                          expectedAccepted=edge['expected']))
+        self.assertEqual((len(cases), len(edges)), (1184, 11))
 
     def test_reject_missing_corrupt_extra_and_wrong_step(self):
         for kind in ('missing', 'truncated', 'unclaimed', 'wrong-step'):

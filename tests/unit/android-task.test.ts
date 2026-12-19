@@ -41,3 +41,22 @@ describe('Android task.dispatch export', () => {
     expect((parsed.payload as Record<string, unknown>).schedule).toBeUndefined();
   });
 });
+
+it('keeps browser-only zero-photo checks local instead of exporting a rejected Android cabinet', () => {
+  const initial = createInitialState();
+  const template = structuredClone(initial.template);
+  template.steps[1].requirements.minPhotos = 0;
+  const edited = applyCommand(initial, { type: 'saveTemplate', commandId: 'browser-only', template });
+  const local = applyCommand(edited, {
+    type: 'dispatch', commandId: 'browser-only-task', assetId: 'asset-a03', assigneeId: 'worker-zhang',
+  });
+  expect(() => toAndroidTaskDispatchJson(local.tasks[0])).toThrow('机柜');
+  expect(local.tasks[0].templateSnapshot.steps[1].requirements.minPhotos).toBe(0);
+});
+
+it('refuses to dispatch a held record to Android', () => {
+  const original = applyCommand(createInitialState(), {
+    type: 'dispatch', commandId: 'original', assetId: 'asset-a03', assigneeId: 'worker-zhang',
+  }).tasks[0];
+  expect(() => toAndroidTaskDispatchJson({ ...original, status: 'needs_review' })).toThrow('待复查');
+});

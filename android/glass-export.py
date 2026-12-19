@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 
 
 def check(test, message):
@@ -30,6 +32,105 @@ def file_sha(path):
     return h.hexdigest()
 
 
+def check_photo(data, photo):
+    width, height = photo['width'], photo['height']
+    check(type(width) is int and type(height) is int and
+          1 <= width <= 8192 and 1 <= height <= 8192 and width * height <= 16_000_000, '照片尺寸无效')
+    if photo['mimeType'] == 'image/png':
+        check(data.startswith(b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR') and data.endswith(b'IEND\xaeB\x60\x82') and
+              int.from_bytes(data[16:20], 'big') == width and int.from_bytes(data[20:24], 'big') == height,
+              'PNG 格式或尺寸不符')
+        offset, has_pixels = 8, False
+        while offset < len(data):
+            end = offset + 8 + int.from_bytes(data[offset:offset + 4], 'big')
+            check(end + 4 <= len(data) and
+                  zlib.crc32(data[offset + 4:end]) == int.from_bytes(data[end:end + 4], 'big'),
+                  'PNG 数据块损坏')
+            kind = data[offset + 4:offset + 8]
+            has_pixels |= kind == b'IDAT' and end > offset + 8
+            if kind == b'IEND':
+                check(end == offset + 8 and end + 4 == len(data), 'PNG 结束块错误')
+            offset = end + 4
+        check(has_pixels and kind == b'IEND', 'PNG 缺少图像或结束块')
+    elif photo['mimeType'] == 'image/jpeg':
+        check(data.startswith(b'\xff\xd8') and data.endswith(b'\xff\xd9'), 'JPEG 格式错误或文件截断')
+    else:
+        check(data[:4] == b'RIFF' and data[8:12] == b'WEBP' and
+              int.from_bytes(data[4:8], 'little') == len(data) - 8, 'WebP 格式错误或文件截断')
+
+
+DECIMAL = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?')
+
+
+def check_step(row, allowed):
+    """Apply Glass StepValidator to the saved snapshot, without a network or a server dependency."""
+    step, done = row['step'], row['completion']
+    result = done.get('result')
+    if step['requirements']['resultRequired']:
+        check(result is not None, '缺少检查结果')
+    elif step['type'] != 'photo_check':
+        check(result is None, '本步未配置检查结果')
+    if done.get('requestId') is not None:
+        check(done['confirmed'] is True, '缺少步骤确认')
+    check(result is None or result in allowed, '该模板不支持此检查状态')
+    if result not in (None, 'normal'):
+        check(isinstance(done.get('note'), str) and done['note'].strip(), '缺少异常说明或停机原因')
+    fault = done.get('faultTime')
+    if fault not in (None, ''):
+        check(result == 'abnormal' and re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', fault), '故障时间无效')
+    fields, values = step.get('fields', []), done.get('readings', {})
+    check(isinstance(values, dict) and values.keys() <= {f['id'] for f in fields}, '存在未定义的读数')
+    if result in ('shutdown', 'standby', 'not_applicable'):
+        return
+    for field in fields:
+        raw = values.get(field['id'])
+        check(isinstance(raw, str) and raw.strip(), '缺少读数')
+        if field['kind'] == 'select':
+            check(raw in field['options'], '无效选项')
+        if field['kind'] == 'number':
+            check(DECIMAL.fullmatch(raw.strip()) and math.isfinite(float(raw)), '需要有限十进制读数')
+            value, low, high = float(raw), field.get('min'), field.get('max')
+            if result != 'abnormal':
+                if low is not None:
+                    check(value > low if field.get('minExclusive') else value >= low, '读数低于标准')
+                if high is not None:
+                    check(value < high if field.get('maxExclusive') else value <= high, '读数超过标准')
+        if result != 'abnormal' and field.get('expected') is not None:
+            check(raw == field['expected'], '读数与标准不一致')
+
+
+def check_report(report):
+    rows = report['steps']
+    check(report['status'] == 'completed' and len(rows) ==
+          report['totalStepCount'] == report['completedStepCount'] >= 3, '报告尚未完成')
+    check(report.get('recheckOf') != report['taskId'], '复检编号与原任务相同')
+    check(rows[0]['step']['type'] == 'asset_check' and rows[-1]['step']['type'] == 'review_submit' and
+          all(r['step']['type'] == 'photo_check' for r in rows[1:-1]), '报告步骤类型或顺序错误')
+    first, last = rows[0]['completion'], rows[-1]['completion']
+    check(first['confirmed'] is True and last['confirmed'] is True, '缺少设备或最终核对确认')
+    check(isinstance(first.get('assetCode'), str) and first['assetCode'].strip() == report['asset']['code'],
+          '核验资产码与报告设备不符')
+    template = report['template']
+    check(not template.get('assetIds') or report['asset']['id'] in template['assetIds'], '设备不属于巡检模板')
+    allowed = {'normal', 'abnormal'}
+    if template.get('category') in ('电气', '暖通'):
+        allowed.update(('shutdown', 'standby'))
+    if template.get('category') == '暖通':
+        allowed.add('not_applicable')
+    for ordinal, row in enumerate(rows, 1):
+        try:
+            check_step(row, allowed)
+        except ValueError as error:
+            raise ValueError(f'第 {ordinal} 项 · {error}') from error
+    counts = {'abnormal': 'abnormalStepCount', 'shutdown': 'shutdownStepCount',
+              'standby': 'standbyStepCount', 'not_applicable': 'notApplicableStepCount'}
+    results = [r['completion'].get('result') for r in rows]
+    check(report['flaggedStepCount'] == sum(result in counts for result in results), '报告关注项数不符')
+    for result, key in counts.items():
+        if key in report:
+            check(report[key] == results.count(result), '报告各状态汇总不符')
+
+
 def verify(path, directory=None):
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
@@ -39,8 +140,8 @@ def verify(path, directory=None):
         data = z.read('report.json')
         report = json.loads(data)
         check(sha(data) == manifest['reportSha256'] and manifest['taskId'] == report['taskId'], '报告摘要或任务编号不符')
-        check(report['status'] == 'completed' and len(report['steps']) ==
-              report['totalStepCount'] == report['completedStepCount'] > 0, '报告尚未完成')
+        check_report(report)
+        dimensions = {}
         expected = []
         ids, steps = set(), set()
         for i, row in enumerate(report['steps'], 1):
@@ -57,6 +158,8 @@ def verify(path, directory=None):
                 member = f'photos/{i}-{j}.{ext}'
                 image = z.read(member)
                 check(sha(image) == photo['sha256'] and len(image) == photo['sizeBytes'], '照片摘要或大小错误')
+                check_photo(image, photo)
+                dimensions[member] = (photo['width'], photo['height'])
                 expected.append(dict(path=member, photoId=photo['photoId'], stepId=key,
                                      sha256=sha(image), sizeBytes=len(image)))
         check(manifest['photos'] == expected, '引用清单不匹配')
@@ -74,8 +177,9 @@ def verify(path, directory=None):
                 if name.startswith('photos/') and sys.platform == 'darwin':
                     sips = subprocess.run(['/usr/bin/sips', '-g', 'pixelWidth', '-g', 'pixelHeight', target],
                                           capture_output=True, timeout=30)
-                    check(sips.returncode == 0 and len(re.findall(rb'pixel(?:Width|Height): [1-9]\d*',
-                                                                 sips.stdout)) == 2, 'Mac 无法打开照片')
+                    properties = dict(re.findall(rb'pixel(Width|Height): ([1-9]\d*)', sips.stdout))
+                    size = tuple(int(properties.get(key, 0)) for key in (b'Width', b'Height'))
+                    check(sips.returncode == 0 and size == dimensions[name], 'Mac 无法打开照片或成片尺寸不符')
     print(f'已验证 {len(steps)} 个步骤、{len(ids)} 张照片。ZIP SHA-256 {file_sha(path)}')
 
 

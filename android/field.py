@@ -17,7 +17,8 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 BUNDLE = HERE.name == "docs"
 ROOT = HERE.parent if BUNDLE else HERE
-VERSION_CODE, VERSION = 3, "0.2.1"
+VERSION_CODE, VERSION = 4, "0.2.1"
+MAC_BUNDLE_NAME = f"Glass3-Mac-{VERSION}-build{VERSION_CODE}-debug"
 MIN_SDK = {"glass": 29, "phone": 24}
 
 

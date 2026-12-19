@@ -45,17 +45,20 @@ class InspectionSyncWorker(
     ): Result {
         // Scope recovery, selection, leases AND retry decisions. An old local-only
         // backlog must never enter a network batch, even when it fills the first page.
+        val session = SyncSession.currentGeneration()
+        val sessionActive = { SyncSession.isCurrent(session, token) }
         val store = PhoneSyncStore(applicationContext, db, endpoint)
         if (!store.recoverStaleSending()) return Result.retry()
         val dueEntries = store.due().take(MAX_BATCH_SIZE)
 
         for (entry in dueEntries) {
-            if (token != SyncSession.token()) return Result.success()
+            if (!sessionActive()) return Result.success()
             val started = System.currentTimeMillis()
             if (!store.markSending(entry.reportId, started)) return Result.retry()
             when (val result = InspectionServerClient.uploadBundle(
                 endpoint, token, entry,
                 java.io.File(applicationContext.filesDir, "photos"),
+                sessionActive = sessionActive,
             )) {
                 ReportUploadResult.Success -> {
                     // The server archived the report and all photo bytes. Keep the
@@ -89,6 +92,9 @@ internal object SyncSession {
     private var generation = 0L
 
     @Synchronized fun currentGeneration(): Long = generation
+
+    @Synchronized fun isCurrent(session: Long, expected: String): Boolean =
+        generation == session && token() == expected
 
     @Synchronized fun update(input: String) {
         generation++

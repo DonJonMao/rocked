@@ -59,7 +59,9 @@ export interface Task {
   templateSnapshot: Template;
   assetSnapshot: Asset;
   assigneeSnapshot: Assignee;
-  status: 'assigned' | 'running' | 'paused' | 'completed';
+  status: 'assigned' | 'running' | 'paused' | 'completed' | 'needs_review';
+  review?: { reason: string; at: string; replacementId: string };
+  reinspectionOf?: string;
   currentStepId: string;
   stepRecords: StepRecord[];
   createdAt: string;
@@ -107,6 +109,7 @@ export type Command = { commandId: string } & (
   | ({ type: 'start' } & TaskCommand)
   | ({ type: 'pause' } & TaskCommand)
   | ({ type: 'resume' } & TaskCommand)
+  | ({ type: 'reinspect'; expectedRevision: number; confirmed: boolean } & StepCommand)
   | ({ type: 'draft'; draft: Draft } & StepCommand)
   | ({ type: 'complete'; draft?: Draft } & StepCommand)
   | ({ type: 'addPhoto'; photo: EvidencePhoto } & StepCommand)

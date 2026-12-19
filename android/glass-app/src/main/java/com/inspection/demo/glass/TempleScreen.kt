@@ -27,6 +27,12 @@ internal class TempleKeys(
     private var source = ""
     private var previous = -1
 
+    fun cancelPress() {
+        pressedAt = null
+        down = null
+        repeated = false
+    }
+
     fun key(event: KeyEvent): Boolean {
         val code = when (event.keyCode) {
             KeyEvent.KEYCODE_DPAD_RIGHT -> 1

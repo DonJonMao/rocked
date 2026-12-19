@@ -276,6 +276,24 @@ internal class GlassTaskStore(context: Context) {
             }
             require(before.records.all { (key, record) -> proposed.records[key] == record })
             require(before.photos.values.filter { it.stepId in before.previousIds }.all { proposed.photos[it.photoId] == it })
+            if (proposed.capture != null && proposed.capture != before.capture) {
+                require(before.editable && canClaimPhoto("photo-${proposed.capture}")) {
+                    "拍照编号冲突，已保留原件"
+                }
+            }
+            // The callback may have been delayed while another task or capture took over.
+            // Recheck both ownership and the actual bytes at the commit boundary.
+            for ((id, meta) in proposed.photos) {
+                val existing = before.photos[id]
+                if (existing != null) {
+                    require(existing == meta)
+                } else {
+                    require(before.editable && before.capture != null && proposed.capture == null &&
+                        id == "photo-${before.capture}" && meta.stepId == before.current?.id &&
+                        proposed.index == before.index && canClaimPhoto(id)) { "照片与本次拍摄请求不符" }
+                    EvidenceArchive.verify(photo(meta), meta)
+                }
+            }
         }
         if (before != null && (before.index != proposed.index || proposed.finished != null ||
                 before.pending != proposed.pending && proposed.pending != null)) {
@@ -304,6 +322,18 @@ internal class GlassTaskStore(context: Context) {
         }
         next
     }
+
+    fun discardUnlinked(meta: PhotoUploadPayload) = synchronized(lock) {
+        if (loadUnreferenced(meta.photoId)) photo(meta).delete()
+    }
+
+    // Gson emits the ASCII photo UUID verbatim. A corrupt neighbouring JSON can
+    // still reserve its IDs without preventing an intact job from taking new photos.
+    // Deletion below always requires a complete, verified read of every owner.
+    private fun canClaimPhoto(key: String): Boolean =
+        checkNotNull(root.listFiles()).filter { it.extension == "json" }.none { file ->
+            key in file.readText()
+        }
 
     private fun loadUnreferenced(key: String) = runCatching {
         checkNotNull(root.listFiles()).filter { it.extension == "json" }.none { key in read(it).photos }

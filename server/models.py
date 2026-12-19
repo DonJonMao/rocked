@@ -4,10 +4,13 @@ import math
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, ValidationInfo, field_validator, model_validator
 
 Id = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
 Text = Annotated[str, Field(min_length=1, max_length=500)]
+LEGACY_RECEIPT = object()
+CABINETS = {"template-cabinet-inspection", "demo-cabinet"}
+TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 FLAGGED = {"abnormal", "shutdown", "standby", "not_applicable"}
 DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
 
@@ -59,6 +62,19 @@ class Schedule(Model):
     timeSlot: Text
     shift: Text | None = None
 
+    @field_validator("date", mode="before")
+    @classmethod
+    def calendar_date(cls, value, info: ValidationInfo):
+        # Earlier Pydantic decoding also accepted midnight timestamps and Unix seconds.
+        if info.context is LEGACY_RECEIPT or type(value) is date:
+            return value
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            raise ValueError("巡检日期格式应为 YYYY-MM-DD")
+        return value
+
+    def valid_slot_and_shift(self) -> bool:
+        return self.shift in {"白班", "夜班"} and TIME.fullmatch(self.timeSlot) is not None
+
 
 class Requirements(Model):
     minPhotos: int = Field(default=0, ge=0, le=30)
@@ -78,6 +94,24 @@ class ReadingField(Model):
     max: float | None = None
     minExclusive: bool = False
     maxExclusive: bool = False
+
+    def validate_definition(self):
+        if not self.label.strip():
+            raise ValueError("检查字段名称不能为空")
+        if self.kind == "select":
+            if (not self.options or any(not o.strip() for o in self.options)
+                    or len(set(self.options)) != len(self.options)
+                    or self.expected is not None and self.expected not in self.options):
+                raise ValueError("选择字段选项或期望值无效")
+        elif self.options or self.expected is not None:
+            raise ValueError("非选择字段不能有选项或期望值")
+        lo, hi = self.min, self.max
+        invalid_bound = any(v is not None and (self.kind != "number" or not math.isfinite(v)) for v in (lo, hi))
+        missing_bound = (self.minExclusive and lo is None) or (self.maxExclusive and hi is None)
+        empty_range = lo is not None and hi is not None and (
+            lo > hi or (lo == hi and (self.minExclusive or self.maxExclusive)))
+        if invalid_bound or missing_bound or empty_range:
+            raise ValueError("检查字段范围无效")
 
 
 class Step(Model):
@@ -101,6 +135,13 @@ class Completion(Model):
     faultTime: str | None = None
     completedAt: datetime | None = None
 
+    @field_validator("confirmed", mode="before")
+    @classmethod
+    def explicit_confirmation(cls, value, info: ValidationInfo):
+        if info.context is not LEGACY_RECEIPT and not isinstance(value, bool):
+            raise ValueError("确认标记必须为布尔值")
+        return value
+
 
 class Photo(Model):
     photoId: Id
@@ -119,7 +160,26 @@ class ReportStep(Model):
     photos: list[Photo] = Field(default_factory=list, max_length=30)
 
 
-class ReportSnapshot(Model):
+class ReceiptRequest(Model):
+    """Only the two idempotent HTTP endpoints opt in to this lookup decoder."""
+
+    _strict_errors: list[dict] | None = PrivateAttr(default=None)
+
+    @classmethod
+    def decode_for_lookup(cls, raw, handler):
+        try:
+            return handler(raw)
+        except ValidationError as strict:
+            try:
+                prior = cls.model_validate(raw, context=LEGACY_RECEIPT)
+            except ValidationError:
+                raise strict from None
+            # Never accept this as a new write or serialize it into the v1 digest.
+            prior._strict_errors = strict.errors(include_input=False, include_context=False, include_url=False)
+            return prior
+
+
+class ReportSnapshot(ReceiptRequest):
     """Decode the v1 wire shape before looking up retries from earlier releases."""
 
     schemaVersion: Literal[1]
@@ -141,9 +201,24 @@ class Report(ReportSnapshot):
     def validate_evidence(self):
         if self.generatedAt.utcoffset() is None:
             raise ValueError("generatedAt 必须包含时区")
+        # New offline reports also need the task guards used on Android. Keep
+        # these checks out of ReportSnapshot so archived receipts remain replayable.
+        if not self.template.name.strip():
+            raise ValueError("模板名称不能为空")
+        if not self.assignee.name.strip():
+            raise ValueError("执行人姓名不能为空")
+        if not self.asset.name.strip() or not self.asset.location.strip():
+            raise ValueError("设备名称和位置不能为空")
+        if len(set(self.template.assetIds)) != len(self.template.assetIds):
+            raise ValueError("模板设备编号重复")
+        slots = self.template.timeSlots
+        if len(set(slots)) != len(slots) or any(not TIME.fullmatch(t) for t in slots):
+            raise ValueError("模板时段无效或重复")
+        if self.schedule and not self.schedule.valid_slot_and_shift():
+            raise ValueError("班次或巡检时段无效")
         if self.template.assetIds and self.asset.id not in self.template.assetIds:
             raise ValueError("巡检设备不属于所选模板")
-        if self.template.id in {"template-cabinet-inspection", "demo-cabinet"} and self.template.category is not None:
+        if self.template.id in CABINETS and self.template.category is not None:
             raise ValueError("机柜模板类别无效")
         if self.template.source and self.template.category not in {"电气", "暖通"}:
             raise ValueError("不支持的源表类别")
@@ -161,6 +236,17 @@ class Report(ReportSnapshot):
         all_photos = set()
         for index, item in enumerate(self.steps):
             step, done, photos = item.step, item.completion, item.photos
+            if not step.title.strip() or not step.instruction.strip():
+                raise ValueError("检查步骤信息不完整")
+            if step.type != "photo_check" and step.fields:
+                raise ValueError("设备核验和提交记录不能要求填写读数")
+            if step.type == "photo_check" and self.template.id in CABINETS and step.requirements.minPhotos < 1:
+                raise ValueError("旧机柜检查项至少需要一张照片")
+            field_ids = {f.id for f in step.fields}
+            if len(field_ids) != len(step.fields):
+                raise ValueError("检查字段编号重复")
+            for field in step.fields:
+                field.validate_definition()
             if done.expectedStepId != step.id or done.revision != index + 1:
                 raise ValueError("步骤编号或提交顺序不一致")
             if step.type in {"asset_check", "review_submit"} and not done.confirmed:
@@ -183,12 +269,9 @@ class Report(ReportSnapshot):
                 raise ValueError("该模板不支持此检查状态")
             if done.result in FLAGGED and not (done.note or "").strip():
                 raise ValueError("异常或停机状态缺少说明")
-            if done.faultTime and (
-                done.result != "abnormal"
-                or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", done.faultTime)
-            ):
+            if done.faultTime and (done.result != "abnormal" or not TIME.fullmatch(done.faultTime)):
                 raise ValueError("仅异常项可填故障发现时间，格式应为 HH:mm")
-            if set(done.readings) - {f.id for f in step.fields}:
+            if set(done.readings) - field_ids:
                 raise ValueError("存在未定义的检查字段")
             if done.result in {"shutdown", "standby", "not_applicable"}:
                 continue
@@ -212,7 +295,7 @@ class Report(ReportSnapshot):
         return self
 
 
-class DispatchRequest(Model):
+class DispatchRequest(ReceiptRequest):
     taskId: Id
     templateId: Id
     assetId: Id
