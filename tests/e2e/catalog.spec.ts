@@ -38,11 +38,11 @@ async function fill(page: Page, step: Template['steps'][number]) {
     else await input.fill(goodValue(field));
   }
 }
-async function finish(page: Page) {
+async function finish(page: Page, expected = '未发现异常') {
   await page.getByRole('checkbox', { name: '我已核对以上记录' }).check();
   await page.getByRole('button', { name: '提交巡检记录', exact: true }).click();
   await page.getByRole('button', { name: '查看巡检报告', exact: true }).click();
-  await expect(page.getByTestId('inspection-report')).toContainText('未发现异常');
+  await expect(page.getByTestId('inspection-report')).toContainText(expected);
 }
 for (const template of templates) {
   test(`原表全流程：${template.name}`, async ({ page }) => {
@@ -151,6 +151,10 @@ test('关机、待机、不涉及可留原因完成；模板选择与编辑保�
   await start(page);
   for (const step of template.steps.slice(1, -1)) {
     await expect(page.getByTestId('current-step')).toContainText(step.title);
+    if (step.id === 'chiller-03') {
+      await page.getByRole('radio', { name: '正常', exact: true }).check();
+      await page.getByLabel('冷凝压力', { exact: true }).fill('958');
+    }
     const status = step.id.endsWith('01') ? '关机' : step.id.endsWith('02') ? '待机' : '不涉及';
     await page.getByRole('radio', { name: status, exact: true }).check();
     await page.getByRole('button', { name: '完成本步', exact: true }).click();
@@ -158,7 +162,11 @@ test('关机、待机、不涉及可留原因完成；模板选择与编辑保�
     await page.getByLabel('状态原因（必填）', { exact: true }).fill('备用机未运行，本项不适用');
     await page.getByRole('button', { name: '完成本步', exact: true }).click();
   }
-  await finish(page);
+  await finish(page, '全部免测，未作判定');
+  const report = page.getByTestId('inspection-report');
+  await expect(report).toContainText('原输入「958」仅留存，不参与判断');
+  await expect(report).not.toContainText('不符合标准');
+  await expect(report).toContainText('免测 9 项');
   await expect(page.getByTestId('inspection-report')).toContainText('冷机现场巡检');
   await expect(page.getByTestId('inspection-report')).toContainText('不涉及');
 });

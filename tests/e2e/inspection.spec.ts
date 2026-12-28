@@ -799,6 +799,8 @@ test('前项失图仅在二次确认后保留原单并复检，重启后可重�
   expect((await db(page)).tasks).toEqual([old]);
   await repeat.click();
   await page.setViewportSize({ width: 1366, height: 768 });
+  await expect(dialog.getByLabel('复检执行人')).toHaveValue('');
+  await dialog.getByLabel('复检执行人').selectOption('worker-li');
   await dialog.getByRole('button', { name: '确认创建复检单' }).click();
   await expect(page.getByRole('button', { name: '开始巡检' })).toBeInViewport({ ratio: 1 });
   expect(await page.locator('.progress-track > span').evaluate(el => el.clientWidth)).toBe(0);
@@ -828,4 +830,160 @@ test('前项失图仅在二次确认后保留原单并复检，重启后可重�
   const stored = await db(page);
   expect(stored.tasks.map(t => t.status)).toEqual(['needs_review', 'completed', 'assigned']);
   expect(stored.events.filter(e => e.type === 'completed').map(e => e.taskId)).toEqual([tasks[1].id]);
+});
+
+test('查看历史单时先切回当前任务，导出文件与表单目标一致', async ({ page }) => {
+  await open(page);
+  await fullTask(page);
+  const exportButton = page.getByRole('button', { name: '导出 Android task.dispatch', exact: true });
+  await expect(exportButton).toHaveCount(0);
+  await page.getByLabel('巡检模板', { exact: true }).selectOption('diesel');
+  await page.getByLabel('目标设备', { exact: true }).selectOption('diesel-west');
+  await page.getByLabel('巡检时段', { exact: true }).selectOption('10:00');
+  await dispatch(page);
+  const [old, active] = (await db(page)).tasks;
+  await page.getByLabel('切换查看任务').selectOption(old.id);
+  await expect(exportButton).toHaveCount(0);
+  await page.getByRole('button', { name: '返回当前任务', exact: true }).click();
+  await expect(page.getByLabel('切换查看任务')).toHaveValue(active.id);
+  const download = page.waitForEvent('download');
+  await exportButton.click();
+  const json = JSON.parse(await readFile(await (await download).path(), 'utf8'));
+  expect(json).toMatchObject({ taskId: active.id, payload: {
+    template: { id: 'diesel' }, asset: { id: 'diesel-west' }, schedule: { timeSlot: '10:00' },
+  } });
+  expect(json.payload).not.toHaveProperty('recheckOf');
+});
+
+test('四号楼复检重新排班，导出包括原单号和补拍步骤，补证后才可提交', async ({ page }) => {
+  await open(page);
+  await page.getByLabel('巡检模板', { exact: true }).selectOption('chiller');
+  await page.getByLabel('目标设备', { exact: true }).selectOption('chiller-1');
+  await page.getByLabel('巡检日期', { exact: true }).fill('2026-12-18');
+  await page.getByLabel('值班工程师', { exact: true }).fill('原值班员');
+  async function verifyAsset() {
+    await page.getByRole('button', { name: '开始巡检', exact: true }).click();
+    await page.getByRole('button', { name: '模拟扫描当前设备' }).click();
+    await page.getByRole('checkbox', { name: '我已核对设备名称与位置' }).check();
+    await page.getByRole('button', { name: '完成本步', exact: true }).click();
+  }
+  async function standby() {
+    await current(page).getByRole('radio', { name: '待机' }).check();
+    await current(page).getByLabel('状态原因（必填）').fill('设备备用');
+    await page.getByRole('button', { name: '完成本步', exact: true }).click();
+  }
+  await dispatch(page);
+  await verifyAsset();
+  await standby();
+  await standby();
+  await expect(current(page)).toContainText('冷凝压力');
+  await photo(page);
+  await standby();
+  await expect(current(page)).toContainText('蒸发压力');
+  const [old] = (await db(page)).tasks;
+  await removePhotoFromStorage(page, old.stepRecords[3].photoIds[0]);
+  await page.getByRole('button', { name: '保留原单并复检' }).click();
+  const dialog = page.getByRole('dialog', { name: '确认复检' });
+  await expect(dialog).toContainText('冷凝压力');
+  await expect(dialog.getByLabel('复检时段')).toHaveValue('');
+  await expect(dialog.getByLabel('复检班次')).toHaveValue('');
+  await expect(dialog.getByLabel('复检值班工程师')).toHaveValue('');
+  await dialog.getByLabel('复检执行人').selectOption('worker-li');
+  await dialog.getByLabel('复检日期').fill('2026-12-19');
+  await dialog.getByLabel('复检时段').selectOption('03:00');
+  await dialog.getByLabel('复检班次').selectOption('夜班');
+  await dialog.getByRole('button', { name: '确认创建复检单' }).click();
+  await expect(page.getByText('收到复检任务', { exact: true })).toBeVisible();
+  await page.reload();
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: '导出 Android task.dispatch', exact: true }).click();
+  const json = JSON.parse(await readFile(await (await download).path(), 'utf8'));
+  expect(json.taskId).not.toBe(old.id);
+  expect(json.payload).toMatchObject({ recheckOf: old.id, requiredPhotoStepIds: ['chiller-03'],
+    assignee: { id: 'worker-li' }, schedule: { date: '2026-12-19', timeSlot: '03:00', shift: '夜班' } });
+  expect(json.payload.schedule).not.toHaveProperty('engineer');
+  await verifyAsset();
+  await standby();
+  await standby();
+  await expect(current(page)).toContainText('复检补拍');
+  await standby();
+  await expect(current(page).getByRole('alert')).toContainText('至少 1 张照片');
+  await photo(page);
+  await page.getByRole('button', { name: '完成本步', exact: true }).click();
+  for (let i = 4; i < old.stepRecords.length - 1; i++) await standby();
+  await finish(page);
+  await page.getByRole('button', { name: '查看巡检报告' }).first().click();
+  const report = page.getByTestId('inspection-report');
+  await expect(report).toContainText(old.id);
+  await expect(report).toContainText('复检补拍项');
+  await expect(report).toContainText('李工');
+  await expect(report).toContainText('2026-12-19');
+});
+
+async function corruptPhoto(page: Page, id: string, damage: number | 'replacement' | 'legacy') {
+  await page.evaluate(async ({id, damage}) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('wearable-inspection-demo');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const tx = db.transaction('photos', 'readwrite');
+    const store = tx.objectStore('photos');
+    const read = store.get(id);
+    read.onsuccess = () => {
+      const photo = read.result as EvidencePhoto;
+      if (damage === 'legacy') {
+        delete photo.sha256;
+        delete photo.sizeBytes;
+        photo.blob = new Blob([new Uint8Array(128)], { type: photo.blob.type });
+      } else if (damage === 'replacement') {
+        photo.blob = new Blob([photo.blob.slice(0, -1), new Uint8Array([0])], { type: photo.blob.type });
+      } else photo.blob = photo.blob.slice(0, damage, photo.blob.type);
+      store.put(photo);
+    };
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+  }, {id, damage});
+}
+
+for (const damage of [1, 24, 'legacy', 'replacement'] as const) {
+  test(`已存照片损坏后终审拒绝且保留复检入口 · ${damage}`, async ({page}) => {
+    await open(page);
+    await start(page);
+    for (let i = 0; i < 3; i++) await completePhotoStep(page);
+    const review = page.getByRole('checkbox', { name: '我已核对以上记录' });
+    await expect(review).toBeVisible();
+    const snapshot = await db(page);
+    const id = snapshot.tasks[0].stepRecords[1].photoIds[0];
+    expect(snapshot.photos.find(photo => photo.id === id)?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    await corruptPhoto(page, id, damage);
+    await page.reload();
+    await expect(page.getByRole('button', { name: '保留原单并复检' })).toBeVisible();
+    await review.check();
+    await page.getByRole('button', { name: '提交巡检记录', exact: true }).click();
+    await expect(current(page).getByRole('alert')).toContainText('第 2 步 · 照片 1');
+    const after = await db(page);
+    expect(after.tasks[0].status).toBe('running');
+    expect(after.events.some(event => event.type === 'completed')).toBe(false);
+  });
+}
+
+test('报告打开后存储中的原图发生变化，重新核验后拒绝下载和打印', async ({ page }) => {
+  await open(page);
+  await fullTask(page);
+  await page.getByRole('button', { name: '查看巡检报告', exact: true }).first().click();
+  const report = page.getByTestId('inspection-report');
+  await expect(report).toBeVisible();
+  const id = (await db(page)).tasks[0].stepRecords[1].photoIds[0];
+  await corruptPhoto(page, id, 'replacement');
+  const downloads: string[] = [];
+  page.on('download', file => downloads.push(file.suggestedFilename()));
+  await report.getByRole('button', { name: '导出 JSON' }).click();
+  await expect(report.getByRole('alert')).toContainText('第 2 步 · 照片 1');
+  await report.getByRole('button', { name: '打印报告' }).click();
+  await expect(report.getByRole('alert')).toContainText('第 2 步 · 照片 1');
+  expect(downloads).toEqual([]);
 });

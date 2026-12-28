@@ -1,4 +1,5 @@
-import { photoIssue, usablePhoto } from './evidence';
+import { requiredRecheckSteps } from './reinspection';
+import { minimumPhotos, photoIssue, usablePhoto } from './evidence';
 import { createInitialState } from '../data/seed';
 import type { AppState, AuditEvent, Command, Draft, StepDefinition, StepRecord, Task, Template } from './types';
 import { allowedResults, allowsStepResult, isInactive, readingErrors, resultLabel } from './readings';
@@ -48,9 +49,8 @@ export function validateStep(task: Task, step: StepDefinition, record: StepRecor
     }
     if (record.draft.confirmed !== true) errors.push('请确认设备名称和位置一致');
   }
-  if (record.photoIds.length < step.requirements.minPhotos) {
-    errors.push(`请先拍摄或选择至少 ${step.requirements.minPhotos} 张照片`);
-  }
+  const minimum = minimumPhotos(task, step);
+  if (record.photoIds.length < minimum) errors.push(`请先拍摄或选择至少 ${minimum} 张照片`);
   if (!allowsStepResult(step) && record.draft.result !== undefined) {
     errors.push('本步未配置检查结果');
   }
@@ -111,6 +111,12 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
     next.events = [...next.events, entry];
   };
   const assign = (snapshot: Pick<Task, 'templateSnapshot' | 'assetSnapshot' | 'assigneeSnapshot' | 'schedule'>): Task => {
+    const template = snapshot.templateSnapshot;
+    if (template.source) {
+      const schedule = snapshot.schedule;
+      if (schedule?.engineer?.trim() && template.source.page !== 1) throw new Error('本表没有值班工程师栏');
+      if (!schedule || !/^\d{4}-\d{2}-\d{2}$/.test(schedule.date) || schedule.date.startsWith('0000-') || Number.isNaN(Date.parse(schedule.date)) || new Date(schedule.date).toISOString().slice(0, 10) !== schedule.date || !template.timeSlots?.includes(schedule.time) || !['白班', '夜班'].includes(schedule.shift)) throw new Error('请填写有效的巡检日期、时段和班次');
+    }
     const id = `task-${command.commandId}`;
     if (state.tasks.some(item => item.id === id)) throw new Error('任务编号重复，请重试');
     const steps = snapshot.templateSnapshot.steps;
@@ -128,11 +134,6 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
     const template = command.templateId ? state.templates.find(item => item.id === command.templateId) : state.template;
     if (!template) throw new Error('请选择有效的巡检模板');
     if (template.assetIds ? !template.assetIds.includes(asset.id) : asset.type !== 'cabinet') throw new Error('目标设备不属于所选巡检模板');
-    if (template.source) {
-      const schedule = command.schedule;
-      if (schedule?.engineer?.trim() && template.source.page !== 1) throw new Error('本表没有值班工程师栏');
-      if (!schedule || !/^\d{4}-\d{2}-\d{2}$/.test(schedule.date) || schedule.date.startsWith('0000-') || Number.isNaN(Date.parse(schedule.date)) || new Date(schedule.date).toISOString().slice(0, 10) !== schedule.date || !template.timeSlots?.includes(schedule.time) || !['白班', '夜班'].includes(schedule.shift)) throw new Error('请填写有效的巡检日期、时段和班次');
-    }
     const templateErrors = validateTemplate(template);
     if (templateErrors.length) throw new Error(templateErrors.join('\n'));
     const task = assign({ templateSnapshot: template, assetSnapshot: asset, assigneeSnapshot: assignee,
@@ -166,10 +167,13 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
       const issue = photoIssue(previous, state.photos, 'submitted');
       if (!issue) throw new Error('已提交步骤的照片完整，无需复检');
       if (state.tasks.some(item => item.id !== task.id && isActive(item))) throw new Error('已有其他未完成的任务');
-      const { templateSnapshot, assetSnapshot, assigneeSnapshot, schedule } = previous;
+      const { templateSnapshot, assetSnapshot } = previous;
+      const assigneeSnapshot = state.assignees.find(person => person.id === command.assigneeId);
+      if (!assigneeSnapshot) throw new Error('请选择本次复检执行人');
       const replacement = assign({ templateSnapshot, assetSnapshot, assigneeSnapshot,
-        schedule: schedule && { date: schedule.date, time: schedule.time, shift: schedule.shift } });
+        schedule: templateSnapshot.source ? command.schedule : undefined });
       replacement.reinspectionOf = task.id;
+      replacement.requiredPhotoStepIds = requiredRecheckSteps(previous, state.photos);
       task.status = 'needs_review';
       task.review = { at: now, reason: issue.message, replacementId: replacement.id };
       next.tasks.push(replacement);

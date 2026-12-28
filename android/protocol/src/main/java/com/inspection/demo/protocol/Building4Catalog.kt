@@ -104,7 +104,8 @@ class Building4Catalog(reader: Reader) {
     fun matchesSiteTask(task: TaskDispatchPayload): Boolean {
         if (isDemo || task.demo != false || task.assignee !in listAssignees()) return false
         return runCatching {
-            loadTask(task.template.id, task.asset.id, "compare", task.assignee, task.schedule) == task
+            loadTask(task.template.id, task.asset.id, "compare", task.assignee, task.schedule) ==
+                task.copy(recheckOf = null, requiredPhotoStepIds = null)
         }.getOrDefault(false)
     }
 }

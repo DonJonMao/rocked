@@ -14,6 +14,8 @@ export interface AndroidTaskDispatchEnvelope {
   taskId: string;
   sentAt: string;
   payload: {
+    recheckOf?: string;
+    requiredPhotoStepIds?: string[];
     template: {
       id: string;
       name: string;
@@ -66,6 +68,15 @@ export function toAndroidTaskDispatch(
   options: { sentAt?: string; messageId?: string } = {},
 ): AndroidTaskDispatchEnvelope {
   if (task.status === 'needs_review') throw new Error('原单待复查，不能再派单');
+  if (task.status === 'completed') throw new Error('已完成的历史任务不能再次派单，请下发新任务');
+  if (task.reinspectionOf !== undefined || task.requiredPhotoStepIds !== undefined) {
+    const required = task.requiredPhotoStepIds;
+    const known = new Set(task.templateSnapshot.steps.map(step => step.id));
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(task.reinspectionOf ?? '') || task.reinspectionOf === task.id || !required?.length ||
+        new Set(required).size !== required.length || required.some(id => !known.has(id))) {
+      throw new Error('复检原单或补拍步骤无效，请核对原始记录');
+    }
+  }
   const sentAt = options.sentAt ?? new Date().toISOString();
   const template = task.templateSnapshot;
   const errors = validateTemplate(template);
@@ -82,6 +93,7 @@ export function toAndroidTaskDispatch(
     taskId: task.id,
     sentAt,
     payload: {
+      ...(task.reinspectionOf ? { recheckOf: task.reinspectionOf, requiredPhotoStepIds: task.requiredPhotoStepIds?.slice() } : {}),
       template: {
         id: template.id,
         name: template.name,

@@ -1,9 +1,15 @@
-import type { EvidencePhoto, Task } from './types';
+import type { EvidencePhoto, Task, StepDefinition } from './types';
+
+export function minimumPhotos(task: Task | undefined, step: StepDefinition): number {
+  return task?.requiredPhotoStepIds?.includes(step.id)
+    ? Math.max(1, step.requirements.minPhotos) : step.requirements.minPhotos;
+}
 
 export function usablePhoto(photo: EvidencePhoto) {
   // Stored File and Blob objects can come from another realm. A size/type pair is not enough.
-  return ['[object Blob]', '[object File]'].includes(Object.prototype.toString.call(photo.blob)) &&
-    typeof photo.blob.slice === 'function' && photo.blob.size > 0 && photo.blob.size <= 10 * 1024 * 1024 &&
+  return !photo.integrityError && ['[object Blob]', '[object File]'].includes(Object.prototype.toString.call(photo.blob)) &&
+    typeof photo.blob.slice === 'function' && photo.blob.size >= (photo.blob.type === 'image/png' ? 57 : 26) &&
+    (photo.sizeBytes === undefined || photo.sizeBytes === photo.blob.size) && photo.blob.size <= 10 * 1024 * 1024 &&
     ['image/jpeg', 'image/png', 'image/webp'].includes(photo.blob.type) &&
     Number.isSafeInteger(photo.width) && photo.width > 0 && Number.isSafeInteger(photo.height) && photo.height > 0;
 }
@@ -31,7 +37,7 @@ export function photoIssue(task: Task, photos: EvidencePhoto[], scope?: { stepId
       }
       seen.add(id);
     }
-    if (record.status === 'completed' && record.photoIds.length < step.requirements.minPhotos) {
+    if (record.status === 'completed' && record.photoIds.length < minimumPhotos(task, step)) {
       return { message: `${label} 的照片数量不足，请从原备份恢复` };
     }
   }

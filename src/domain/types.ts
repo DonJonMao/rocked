@@ -62,6 +62,7 @@ export interface Task {
   status: 'assigned' | 'running' | 'paused' | 'completed' | 'needs_review';
   review?: { reason: string; at: string; replacementId: string };
   reinspectionOf?: string;
+  requiredPhotoStepIds?: string[];
   currentStepId: string;
   stepRecords: StepRecord[];
   createdAt: string;
@@ -77,6 +78,10 @@ export interface EvidencePhoto {
   source: 'fixture' | 'upload' | 'camera';
   isDemo: boolean;
   blob: Blob;
+  /** Older rows have no original digest. Never invent one on readback. */
+  sha256?: string;
+  sizeBytes?: number;
+  integrityError?: boolean;
   width: number;
   height: number;
   addedAt: string;
@@ -109,7 +114,7 @@ export type Command = { commandId: string } & (
   | ({ type: 'start' } & TaskCommand)
   | ({ type: 'pause' } & TaskCommand)
   | ({ type: 'resume' } & TaskCommand)
-  | ({ type: 'reinspect'; expectedRevision: number; confirmed: boolean } & StepCommand)
+  | ({ type: 'reinspect'; expectedRevision: number; confirmed: boolean; assigneeId: string; schedule?: InspectionSchedule } & StepCommand)
   | ({ type: 'draft'; draft: Draft } & StepCommand)
   | ({ type: 'complete'; draft?: Draft } & StepCommand)
   | ({ type: 'addPhoto'; photo: EvidencePhoto } & StepCommand)

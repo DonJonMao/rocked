@@ -28,6 +28,7 @@ class RokidGlassTransport(private val context: Context) {
     }
 
     var onStatus: (String) -> Unit = {}
+    var onTaskReturn: (String, String) -> Unit = { _, _ -> }
     var onDispatch: (ProtocolEnvelope) -> Unit = {}
     var onStepAck: (String, StepAckPayload) -> Unit = { _, _ -> }
     var onPhotoAck: (String, PhotoAckPayload) -> Unit = { _, _ -> }
@@ -102,6 +103,10 @@ class RokidGlassTransport(private val context: Context) {
         runCatching {
             when (envelope.type) {
                 "task.dispatch" -> onDispatch(envelope)
+                "task.return" -> {
+                    val ack = ProtocolCodec.payload(envelope, TaskAckPayload::class.java) as TaskAckPayload
+                    onTaskReturn(checkNotNull(envelope.taskId), checkNotNull(ack.reason))
+                }
                 // The immutable pending request in the atomic task record is the replay
                 // boundary. Command IDs alone cannot identify two different rejections.
                 "step.ack" -> onStepAck(checkNotNull(envelope.taskId),

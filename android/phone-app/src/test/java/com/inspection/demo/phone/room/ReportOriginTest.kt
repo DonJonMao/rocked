@@ -140,6 +140,57 @@ class ReportOriginTest {
         return StepCompletePayload("second", 2, result = "normal", confirmed = true, photoIds = ids)
     }
 
+    @Test fun pendingReturnBlocksLateChangesAndOnlyIssuerCanConfirm() = runBlocking {
+        val id = "misassigned"
+        assertTrue(store.saveServerDispatch(id, task, endpoint).accepted)
+        assertFalse(store.requestReturn(id, "误领", other).accepted)
+        assertFalse(store.requestReturn(id, "   ", endpoint).accepted)
+        assertTrue(store.requestReturn(id, "误领", endpoint).accepted)
+        val restarted = PhoneTaskStore(app, db)
+        assertEquals("误领", restarted.returnCandidate()?.pendingReason)
+        assertFalse(restarted.saveServerDispatch(id, task, endpoint).accepted)
+        assertFalse(restarted.markDelivery(id, "accepted").accepted)
+        assertFalse(restarted.markStepComplete(id, StepCompletePayload("first", 1, confirmed = true, assetCode = "A-1")).accepted)
+        assertFalse(restarted.saveDispatch("next", task).accepted)
+        assertFalse(restarted.confirmServerReturn(id, other).accepted)
+        assertFalse(restarted.confirmServerReturn("other", endpoint).accepted)
+        assertTrue(restarted.requestReturn(id, "误领", endpoint).accepted)
+        assertTrue(restarted.confirmServerReturn(id, endpoint).accepted)
+        assertEquals("误领", restarted.returnedReason(id))
+        assertEquals("returned", restarted.loadHistory().single().status)
+        assertTrue(restarted.saveDispatch("next", task).accepted)
+        assertFalse(restarted.confirmServerReturn(id, endpoint).accepted)
+        assertFalse(restarted.saveServerDispatch(id, task, endpoint).accepted)
+        assertEquals("next", restarted.load()?.taskId)
+        assertTrue(PhoneSyncStore(app, db).load().isEmpty())
+    }
+
+    @Test fun adminReturnReleasesOnlyIncompleteServerTask() = runBlocking {
+        assertTrue(store.saveServerDispatch("server", task, endpoint).accepted)
+        assertTrue(store.confirmServerReturn("server", endpoint).accepted)
+        assertEquals("管理台已退单", store.returnedReason("server"))
+        assertTrue(store.saveServerDispatch("done", task, endpoint).accepted)
+        complete("done")
+        assertFalse(store.requestReturn("done", "误领", endpoint).accepted)
+        assertFalse(store.confirmServerReturn("done", endpoint).accepted)
+        assertEquals("completed", store.report("done")?.status)
+        assertEquals("done", PhoneSyncStore(app, db).load().single().taskId)
+    }
+
+    @Test fun offlineReturnPreservesProgressAndNeverUploads() = runBlocking {
+        assertTrue(store.saveDispatch("local", task).accepted)
+        val confirmed = StepCompletePayload("first", 1, confirmed = true, assetCode = "A-1")
+        assertTrue(store.markStepComplete("local", confirmed).accepted)
+        assertFalse(store.confirmServerReturn("local", endpoint).accepted)
+        assertTrue(store.requestReturn("local", "设备错误").accepted)
+        assertEquals("设备错误", store.returnedReason("local"))
+        assertEquals(1, store.report("local")?.completedStepCount)
+        assertFalse(store.markStepComplete("local", confirmed).accepted)
+        assertFalse(store.saveDispatch("local", task).accepted)
+        assertTrue(store.saveDispatch("next", task).accepted)
+        assertTrue(PhoneSyncStore(app, db).load().isEmpty())
+    }
+
     @Test fun serverLimitCountsOnlySelectedEvidenceAndLeavesRejectedStepEditable() = runBlocking {
         val id = "limit"
         assertTrue(store.saveServerDispatch(id, withMinimum(30), endpoint).accepted)

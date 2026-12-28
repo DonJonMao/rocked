@@ -1,0 +1,9 @@
+{
+  "type": "task.return",
+  "version": 1,
+  "messageId": "msg-return-job-1",
+  "commandId": "cmd-return-job-1",
+  "taskId": "job-1",
+  "sentAt": "2026-12-28T10:10:00+08:00",
+  "payload": { "accepted": true, "reason": "选错设备，已退回" }
+}

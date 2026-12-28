@@ -144,6 +144,29 @@ class GlassUiTest {
         return Job(id, task, local = true, draft = Draft(assetCode = task.asset.code, confirmed = true))
     }
 
+    private val recheckSchedule = InspectionSchedule("2026-12-25", "10:15", "白班")
+
+    private fun Job.retry(id: String) = recheck(catalog.listAssignees().last(), recheckSchedule, id)
+
+    private fun confirmRecheck() {
+        tap("确认转入复检")
+        // No task is committed until the operator has supplied this visit's details.
+        assertNull(activity.job)
+        assertTrue(store.load().none { it.active })
+        tap("日期")
+        tap("清空输入")
+        type(recheckSchedule.date)
+        tap("时段")
+        type(recheckSchedule.timeSlot)
+        tap("班次")
+        tap("白班")
+        tap("执行人")
+        tap(catalog.listAssignees().last().name)
+        tap("创建并开始复检")
+        assertEquals(recheckSchedule, saved.task.schedule)
+        assertEquals(catalog.listAssignees().last(), saved.task.assignee)
+    }
+
     private fun prepareLocal(id: String = "quick", withPhoto: Boolean = false): Job {
         val job = quickTask(id)
         val opened = job.submit(job.candidate()).copy(draft = Draft("normal", mapOf("condensingPressure" to "900")))
@@ -289,7 +312,7 @@ class GlassUiTest {
         assertNull(store.load().single().report)
         assertTrue(ui.message, ui.message.contains("第 2 项") && ui.message.contains("照片 1"))
         tap("保留原单并复检")
-        tap("确认转入复检")
+        confirmRecheck()
         assertNotEquals(review.id, saved.id)
         assertEquals(0, saved.index)
         assertTrue(saved.photos.isEmpty() && saved.records.isEmpty())
@@ -310,6 +333,94 @@ class GlassUiTest {
 
     @Test fun missingPreviousPhotoAtFinalReviewWithoutRestart() = damagedReview(false)
     @Test fun sameNameTamperingBeforeFinalReviewOnRestart() = damagedReview(true)
+
+    @Test fun cancelledAndAbortedAttemptsCanBeRetriedFromTheOriginalAfterRestart() {
+        val draft = prepareLocal(withPhoto = true)
+        val original = store.save(null, draft.submit(draft.candidate()))
+        val missing = original.photos.keys.single()
+        assertTrue(store.photo(original.photos.getValue(missing)).delete())
+        val source = store.save(original, original.stop("前项缺图", setOf(missing)))
+        open()
+        repeat(3) { attempt ->
+            tap("历史报告")
+            tap("待复查")
+            tap("开始复检")
+            confirmRecheck()
+            assertEquals(source.id, saved.recheckOf)
+            assertEquals(listOf("chiller-pressure"), saved.task.requiredPhotoStepIds)
+            assertEquals(1, store.load().count { it.active })
+            assertThrows(IllegalArgumentException::class.java) { store.save(null, source.retry("duplicate")) }
+            if (attempt == 2) return@repeat
+            if (attempt == 1) {
+                tap("现场资产码")
+                type("1")
+            }
+            press(KeyEvent.KEYCODE_BACK)
+            if (attempt == 0) {
+                tap("取消本机任务")
+                tap("确认取消")
+            } else {
+                tap("中止并保留记录")
+                tap("计划或人员有误")
+                tap("确认中止")
+            }
+            controller.recreate()
+            settle()
+        }
+        val jobs = store.load()
+        assertEquals(source, jobs.single { it.id == source.id })
+        assertEquals(setOf("cancelled", "aborted", null), jobs.filter { it.recheckOf == source.id }.map { it.stopped?.status }.toSet())
+    }
+
+    @Test fun completedJobCanBeRecheckedOnlyAfterLossAndKeepsItsOriginalReport() {
+        val draft = prepareLocal(withPhoto = true)
+        val final = draft.submit(draft.candidate()).copy(draft = Draft(confirmed = true))
+        val original = store.save(null, final.submit(final.candidate()))
+        val photo = original.photos.values.single()
+        val expected = original.recheck(catalog.listAssignees().last(), recheckSchedule, "B", setOf(photo.photoId))
+        assertThrows(IllegalArgumentException::class.java) { store.save(null, expected) }
+        open()
+        tap("历史报告")
+        tap("已完成")
+        tap("检查缺图并复检")
+        tap("确认转入复检")
+        assertEquals(listOf(original), store.load())
+        assertTrue(store.photo(photo).delete())
+        tap("检查缺图并复检")
+        confirmRecheck()
+        assertEquals(expected.task, saved.task)
+        assertEquals(original, store.load().single { it.id == original.id })
+    }
+
+    @Test fun legacyRecheckWithoutTargetsIsRetainedAndCannotSilentlyCompleteWithoutProof() {
+        val draft = prepareLocal(withPhoto = true)
+        val old = store.save(null, draft.submit(draft.candidate()))
+        val photo = old.photos.values.single()
+        assertTrue(store.photo(photo).delete())
+        val source = store.save(old, old.stop("已交照片损坏", setOf(photo.photoId)))
+        val legacy = prepareLocal("legacy").copy(recheckOf = source.id)
+        val data = com.google.gson.Gson().toJson(legacy)
+        val path = File(app.filesDir, "inspections/${PhotoIntegrity.sha256(legacy.id.toByteArray())}.json")
+        path.writeText(PhotoIntegrity.sha256(data.toByteArray()) + "\n" + data)
+        open()
+        assertEquals(legacy, saved)
+        assertFalse(saved.editable)
+        tap("中止并保留记录")
+        tap("证据需重新采集")
+        tap("确认中止")
+        tap("历史报告")
+        tap("待复查")
+        tap("开始复检")
+        confirmRecheck()
+        assertEquals(listOf("chiller-pressure"), saved.task.requiredPhotoStepIds)
+        assertEquals(legacy.draft, store.load().single { it.id == legacy.id }.draft)
+        // Older releases could also close a reinspection without replacing the lost photo.
+        val review = legacy.copy(recheckOf = null).submit(legacy.candidate()).copy(draft = Draft(confirmed = true))
+        val done = review.submit(review.candidate())
+        val legacyReport = done.copy(recheckOf = source.id, report = done.report?.copy(recheckOf = source.id))
+        legacyReport.checkShape()
+        assertTrue(source.canRecheck(listOf(source, legacyReport)))
+    }
 
     @Test fun interruptedKeyCannotConfirmAbortAfterLosingForeground() {
         val active = store.save(null, prepareLocal())
@@ -347,7 +458,7 @@ class GlassUiTest {
         val original = store.photo(meta).readBytes()
         store.photo(meta).delete()
         val review = store.save(old, old.stop("前项损坏", setOf(meta.photoId)))
-        val child = store.save(null, review.recheck())
+        val child = store.save(null, review.retry("child"))
         val first = child.copy(draft = Draft(assetCode = child.task.asset.code, confirmed = true))
         val current = store.save(child, first.submit(first.candidate()))
         // Even a repeated request identifier must not adopt the original evidence.
@@ -534,13 +645,13 @@ class GlassUiTest {
         assertFalse(archived.active)
         assertEquals("review", archived.stopped?.status)
         assertThrows(IllegalArgumentException::class.java) {
-            store.save(null, archived.recheck("invalid").copy(draft = Draft(confirmed = true)))
+            store.save(null, archived.retry("invalid").copy(draft = Draft(confirmed = true)))
         }
         open()
         tap("历史报告")
         tap("待复查")
         tap("开始复检")
-        tap("确认转入复检")
+        confirmRecheck()
         assertEquals(archived.id, saved.recheckOf)
         assertEquals(1, store.load().count { it.active })
         tap("完成本项")
@@ -552,16 +663,22 @@ class GlassUiTest {
         tap("冷凝压力")
         type("901")
         result("正常")
+        tap("完成本项")
+        assertEquals(1, saved.index)
+        assertTrue(ui.message.contains("照片"))
         picture()
         tap("完成本项")
         tap("[未勾选]")
         tap("最终提交")
         val report = checkNotNull(saved.report)
         assertEquals(archived.id, report.recheckOf)
+        assertEquals(listOf("chiller-pressure"), report.requiredPhotoStepIds)
+        assertEquals(catalog.listAssignees().last(), report.assignee)
+        assertEquals(recheckSchedule, report.schedule)
         assertEquals("901", report.steps[1].completion!!.readings.values.single())
         assertNotEquals(original.photoId, report.steps[1].photos.single().photoId)
         assertEquals(archived, store.load().single { it.id == archived.id })
-        assertThrows(IllegalArgumentException::class.java) { store.save(null, archived.recheck("duplicate")) }
+        assertThrows(IllegalArgumentException::class.java) { store.save(null, archived.retry("duplicate")) }
         assertEquals(1, store.load().count { it.finished != null })
     }
 
@@ -632,7 +749,7 @@ class GlassUiTest {
         tap("查看照片")
         assertTrue(ui.message, ui.message.contains("第 2 项") && ui.message.contains("照片 1"))
         tap("保留原单并复检")
-        tap("确认转入复检")
+        confirmRecheck()
         assertEquals(review.id, saved.recheckOf)
         assertEquals(0, saved.index)
         assertFalse(saved.draft.confirmed)
@@ -1041,6 +1158,31 @@ class GlassUiTest {
         ack(current, true)
         assertEquals(1, saved.index)
         assertEquals(current, store.load().single().records[current.expectedStepId])
+    }
+
+    @Test fun phoneReturnArchivesPendingDraftAndIgnoresLateAcknowledgement() {
+        val initial = quickTask().copy(local = false)
+        val outbound = store.save(null, initial.submit(initial.candidate()))
+        open()
+        val channel = activity.connection()
+        channel.onTaskReturn(outbound.id, "巡检对象选错")
+        settle()
+        assertNull(activity.job)
+        val returned = store.load().single()
+        assertEquals("returned", returned.stopped?.status)
+        assertEquals(outbound.pending, returned.pending)
+        val sent = checkNotNull(outbound.pending)
+        channel.onStepAck(outbound.id, StepAckPayload(sent.expectedStepId, sent.revision, true, requestId = sent.requestId))
+        loop.idleFor(java.time.Duration.ofSeconds(12))
+        settle()
+        controller.recreate()
+        settle()
+        assertNull(activity.job)
+        assertEquals(returned, store.load().single())
+        tap("历史报告")
+        tap("已退回")
+        find("查看退单信息")
+        tap("查看未提交草稿")
     }
 
     @Test fun unsolicitedDispatchNeverReplacesLocalTaskAndHeartbeatsKeepValidation() {

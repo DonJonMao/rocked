@@ -16,6 +16,13 @@ export async function validateImage(blob: Blob): Promise<{ width: number; height
   const png = bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71 && bytes[4] === 13 && bytes[5] === 10 && bytes[6] === 26 && bytes[7] === 10;
   const webp = String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF' && String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP';
   if (!(blob.type === 'image/jpeg' ? jpeg : blob.type === 'image/png' ? png : webp)) throw new Error('图片内容与格式不符或文件已损坏，请重新选择。');
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const image = await createImageBitmap(blob);
+      try { return { width: image.width, height: image.height }; }
+      finally { image.close(); }
+    } catch { throw new Error('图片无法解码，请重新选择。'); }
+  }
   const url = URL.createObjectURL(blob);
   try {
     const image = await loadImage(url);

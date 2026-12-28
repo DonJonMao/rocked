@@ -211,3 +211,76 @@ def test_modified_photo_blocked_until_repaired(context):
     assert upload(client, "task-test", photo_id, data).status_code == 200
     assert client.post(url + "/finalize", headers=DEVICE).status_code == 200
     assert client.get(url + "/photos/" + photo_id, headers=ADMIN).content == data
+
+
+@pytest.mark.parametrize('actor', [ADMIN, DEVICE])
+@pytest.mark.parametrize('stage', ['queued', 'received', 'partial', 'ready'])
+def test_return_releases_only_that_task_and_preserves_evidence(context, actor, stage):
+    client, settings = context
+    envelope, request = dispatch(client)
+    path = "/api/inspection/tasks/task-test"
+    base = "/api/inspection/reports/task-test"
+    report, images = make_report(envelope)
+    if stage != 'queued':
+        assert client.post(path + '/ack', headers=DEVICE).status_code == 200
+    if stage in ('partial', 'ready'):
+        assert submit(client, report).status_code == 201
+        for photo, data in images.items():
+            assert upload(client, "task-test", photo, data).status_code == 200
+            if stage == 'partial':
+                break
+    outcome = client.post(path + '/return', json={'reason': ' 误领设备 '}, headers=actor)
+    assert outcome.status_code == 200, outcome.text
+    receipt = outcome.json()
+    assert receipt['id'] == 'task-test' and receipt['status'] == 'returned'
+    assert receipt['returned_by'] == ('admin' if actor == ADMIN else settings.device_id)
+    assert receipt['return_reason'] == '误领设备'
+    assert client.get('/api/inspection/tasks/next', headers=DEVICE).status_code == 204
+    assert client.post('/api/inspection/tasks', headers=ADMIN, json=request).status_code == 409
+    replacement, _ = dispatch(client, task_id="job-b")
+    # Replay and resume after loss of the response or a restart.
+    with TestClient(create_app(settings)) as restarted:
+        assert restarted.get(path + '/status', headers=DEVICE).json() == receipt
+        assert restarted.post(path + '/return', headers=DEVICE, json={'reason': '换班'}).json() == receipt
+        assert restarted.get('/api/inspection/tasks/next', headers=DEVICE).json() == replacement
+        assert restarted.post(path + '/ack', headers=DEVICE).status_code == 409
+        assert submit(restarted, report).status_code == 409
+        if stage in ('partial', 'ready'):
+            assert restarted.post(base + '/finalize', headers=DEVICE).status_code == 409
+            detail = restarted.get(base, headers=ADMIN).json()
+            assert detail['state'] == 'returned' and detail['finalized_at'] is None
+            assert [e['action'] for e in detail['events']].count('task.returned') == 1
+            photo, data = next(iter(images.items()))
+            assert restarted.get(base + '/photos/' + photo, headers=ADMIN).content == data
+            assert upload(restarted, 'task-test', photo, data).status_code == 409
+
+
+def test_return_scope_and_reason(context):
+    client, settings = context
+    dispatch(client)
+    path = "/api/inspection/tasks/task-test/return"
+    for bad in ["", "  ", "x" * 201, "\x00", 3]:
+        assert client.post(path, headers=DEVICE, json={"reason": bad}).status_code == 422
+    body = {"reason": "误领"}
+    assert client.post(path, json=body).status_code == 401
+    with TestClient(create_app(replace(settings, device_id='different'))) as other:
+        assert other.post(path, json=body, headers=DEVICE).status_code == 404
+        assert other.get(path.replace('/return', '/status'), headers=DEVICE).status_code == 404
+    assert client.get('/api/inspection/tasks/next', headers=DEVICE).status_code == 200
+
+
+def test_only_return_or_finalize_can_win(client):
+    envelope, _ = dispatch(client)
+    report, images = make_report(envelope)
+    assert submit(client, report).status_code == 201
+    for photo, data in images.items():
+        assert upload(client, "task-test", photo, data).status_code == 200
+    path = "/api/inspection/tasks/task-test"
+    base = "/api/inspection/reports/task-test"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        finish = pool.submit(client.post, base + '/finalize', headers=DEVICE)
+        cancel = pool.submit(client.post, path + '/return', headers=ADMIN, json={'reason': '误领'})
+    assert sorted([finish.result().status_code, cancel.result().status_code]) == [200, 409]
+    state = client.get(path + '/status', headers=DEVICE).json()['status']
+    assert state == ('completed' if finish.result().status_code == 200 else 'returned')
+    assert client.get(base, headers=ADMIN).json()['state'] == ('complete' if state == 'completed' else 'returned')

@@ -73,6 +73,22 @@ try {
   await page.reload();
   await page.locator('#workspace').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#reports tr').filter({ hasText: task.taskId }).count(), 1);
+  assert.equal(await page.locator('#tasks tr').filter({hasText: task.taskId}).getByRole('button', {name:'退回任务'}).count(), 0);
+  const testAssignee = '模拟退单-' + crypto.randomUUID();
+  await page.getByLabel('执行人').fill(testAssignee);
+  await page.getByRole('button', { name: '下发到手机', exact: true }).click();
+  const wrongTask = page.locator('#tasks tr').filter({hasText: testAssignee});
+  const dialogs = [];
+  page.on('dialog', async dialog => {
+    dialogs.push(dialog.type());
+    if (dialog.type() === 'prompt') await dialog.accept('选错设备');
+    else await dialog.accept();
+  });
+  await wrongTask.getByRole('button', {name: '退回任务'}).click();
+  await wrongTask.getByText('已退回 · 未归档').waitFor();
+  assert.deepEqual(dialogs, ['prompt', 'confirm']);
+  assert((await wrongTask.innerText()).includes('选错设备'));
+  assert.equal((await context.request.get(`${base}/tasks/next`, {headers: device})).status(), 204);
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ console: 'passed', taskId: task.taskId, photos: 3, viewports: 3, reload: 'passed', pageErrors: 0 }));
 } finally { await browser.close(); }

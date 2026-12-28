@@ -1,6 +1,7 @@
 import templateSeed from '../../seed/inspection-template.json';
 import assetSeed from '../../seed/assets.json';
 import catalog from '../../seed/building4-catalog.json';
+import { restoreRecheckSteps } from '../domain/reinspection';
 import type { AppState, Template } from '../domain/types';
 
 export const defaultAssetId = assetSeed.defaultAssetId;
@@ -19,7 +20,8 @@ export function createInitialState(): AppState {
 }
 
 /** Add the catalog to existing browsers without resetting tasks, photos or edited templates. */
-export function migrateCatalog(state: AppState): AppState {
+export function migrateCatalog(previous: AppState): AppState {
+  const state = restoreRecheckSteps(previous);
   const defaults = createInitialState();
   const templates = state.templates ?? [state.template];
   const missingTemplates = defaults.templates.filter(item => !templates.some(saved => saved.id === item.id));

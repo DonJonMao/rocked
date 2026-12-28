@@ -73,6 +73,100 @@ class GlassRecoveryTest {
     private fun last() = ready.send().yes().copy(draft = reading("890")).send().yes()
         .copy(draft = Draft(confirmed = true)).send()
 
+    @Test fun returnBeforeDeliveryBlocksLateDispatchWithoutInventingAJob() {
+        assertNull(db.returnRemote(ready.id, "误领"))
+        assertTrue(db.wasReturned(ready.id))
+        assertTrue(db.load().isEmpty())
+        assertThrows(IllegalArgumentException::class.java) { db.save(null, ready) }
+        val local = db.save(null, ready.copy(id = "local", local = true))
+        assertNull(db.returnRemote(local.id, "原手机退回"))
+        assertFalse(db.wasReturned(local.id))
+        assertEquals(listOf(local), db.load())
+    }
+
+    @Test fun returnedPendingAndWaitingTerminalRecordsStayReadOnlyAcrossRestart() {
+        val records = listOf(last(), last().yes(), last().receiveTerminal())
+        records.forEachIndexed { index, job ->
+            val active = db.save(null, job.copy(id = "to-return-$index"))
+            val returned = checkNotNull(db.returnRemote(active.id, "设备故障"))
+            assertFalse(returned.active)
+            assertFalse(returned.waitingTerminal)
+            assertNull(returned.recovery)
+            assertTrue(db.wasReturned(active.id))
+            assertEquals(active.records, returned.records)
+            assertEquals(active.pending, returned.pending)
+            assertEquals(returned, db.returnRemote(active.id, "迟到的重试"))
+            assertSame(returned, returned.receiveTerminal())
+            active.pending?.let { assertSame(returned, returned.acknowledge(it.ack(true))) }
+            assertThrows(IllegalArgumentException::class.java) { db.save(active, active.receiveTerminal()) }
+            assertEquals(returned, db.load().single { it.id == active.id })
+        }
+        val finished = db.save(null, last().yes().receiveTerminal())
+        assertNull(db.returnRemote(finished.id, "迟到退单"))
+        assertFalse(db.wasReturned(finished.id))
+        assertEquals(finished, db.load().single { it.id == finished.id })
+    }
+
+    @Test fun externalRecheckRetainsParentAndRequiresItsOwnStepPhoto() {
+        val external = ready.task.copy(recheckOf = "web-first", requiredPhotoStepIds = listOf("chiller-pressure"))
+        val first = db.save(null, Job("import", external, false, started = true, draft = ready.draft))
+        val next = db.save(first, first.send().yes()).copy(draft = reading("890"))
+        assertTrue(next.errors(next.candidate()).any { "照片" in it })
+        assertThrows(IllegalStateException::class.java) { next.send() }
+        val meta = photo()
+        val captured = next.copy(photos = mapOf(meta.photoId to meta))
+        val report = captured.send().yes().copy(draft = Draft(confirmed = true)).send().yes().receiveTerminal().report
+        assertEquals("web-first", report?.recheckOf)
+        assertEquals(external.requiredPhotoStepIds, report?.requiredPhotoStepIds)
+    }
+
+    @Test fun secondReinspectionInheritsEveryOutstandingStepAndKeepsActualCrew() {
+        val catalog = Building4Catalog(app.assets.open("building4-catalog.json").bufferedReader())
+        val old = InspectionSchedule("2026-12-18", "03:00", "夜班", "原值班员")
+        val fresh = InspectionSchedule("2026-12-19", "09:30", "白班")
+        val operator = catalog.listAssignees().last()
+        val first = catalog.loadTask("chiller", taskId = "A", schedule = old)
+        fun complete(before: Job, picture: Boolean): Job {
+            val current = checkNotNull(before.current)
+            val draft = if (current.type == "asset_check") Draft(assetCode = before.task.asset.code, confirmed = true)
+                else Draft(result = "standby", note = "备用机未启动")
+            var entered = db.save(before, before.copy(draft = draft))
+            if (picture) {
+                val capture = uuid()
+                val key = "photo-$capture"
+                val taking = db.save(entered, entered.copy(capture = capture))
+                val file = png().copyTo(File(app.filesDir, "photos/$key.jpg"))
+                val meta = EvidenceArchive.describe(file, key, current.id)
+                entered = db.save(taking, taking.copy(capture = null, photos = taking.photos + (key to meta)))
+            }
+            return db.save(entered, entered.send())
+        }
+        fun lose(job: Job, step: String): Job {
+            val meta = job.photos.values.single { it.stepId == step }
+            assertTrue(db.photo(meta).delete())
+            return db.save(job, job.stop("损坏", setOf(meta.photoId)))
+        }
+        val a = complete(complete(db.save(null, Job("A", first, true)), false), true)
+        val source = lose(a, "chiller-01")
+        val b = complete(db.save(null, source.recheck(operator, fresh, "B")), false)
+        assertEquals(old, source.task.schedule)
+        assertEquals(fresh, b.task.schedule)
+        assertEquals(operator, b.task.assignee)
+        assertNull(b.task.schedule?.engineer)
+        val second = lose(complete(complete(b, true), true), "chiller-02")
+        assertThrows(IllegalArgumentException::class.java) { db.save(null, source.recheck(operator, fresh, "parallel")) }
+        val c = second.recheck(operator, fresh, "C")
+        assertEquals(listOf("chiller-01", "chiller-02"), c.task.requiredPhotoStepIds)
+        assertThrows(IllegalArgumentException::class.java) {
+            db.save(null, c.copy(task = c.task.copy(requiredPhotoStepIds = listOf("chiller-01"))))
+        }
+        val afterFirst = complete(complete(db.save(null, c), false), true)
+        val noPicture = afterFirst.copy(draft = Draft(result = "standby", note = "备用机"))
+        assertThrows(IllegalStateException::class.java) { noPicture.send() }
+        assertEquals("chiller-03", complete(afterFirst, true).current?.id)
+        assertEquals(listOf(old, fresh, fresh), db.load().sortedBy { it.id }.map { it.task.schedule })
+    }
+
     @Test fun terminalBeforeAckSurvivesProcessDeath() {
         db.save(null, last().receiveTerminal())
         val restored = db.load().single()

@@ -1,8 +1,10 @@
+import { readFileSync } from 'node:fs';
 import { Blob as NodeBlob } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
-import { createInitialState } from '../../src/data/seed';
+import { createInitialState, migrateCatalog } from '../../src/data/seed';
 import { applyCommand, validateStep, validateTemplate } from '../../src/domain/commands';
 import type { AppState, Command, EvidencePhoto, Task } from '../../src/domain/types';
+import { toAndroidTaskDispatch } from '../../src/services/androidTask';
 import { exportRecord, reportConclusion, stats } from '../../src/services/report';
 
 type Input = Command extends infer C ? C extends Command ? Omit<C, 'commandId'> : never : never;
@@ -22,8 +24,8 @@ function photoStep(): AppState {
 }
 function photo(state: AppState): EvidencePhoto {
   return { id: `photo-${++sequence}`, taskId: taskOf(state).id, stepId: taskOf(state).currentStepId,
-    source: 'fixture', isDemo: true, blob: new NodeBlob(['test-image'], { type: 'image/png' }) as unknown as Blob,
-    width: 40, height: 30, addedAt: now, name: '演示素材.png' };
+    source: 'fixture', isDemo: true, blob: new NodeBlob([readFileSync('protocol/photo-0001.png')], { type: 'image/png' }) as unknown as Blob,
+    width: 24, height: 16, addedAt: now, name: '演示素材.png' };
 }
 function addPhoto(state: AppState): AppState { return run(state, { type: 'addPhoto', ...current(state), photo: photo(state) }); }
 function finishCheck(state: AppState, abnormal = false): AppState {
@@ -229,7 +231,7 @@ describe('templates, history, reporting and reset', () => {
     expect(exported.photos.every((entry) => entry.taskId === first.id && entry.source === 'fixture' && entry.isDemo)).toBe(true);
     expect(JSON.stringify(exported)).not.toContain('blob:');
     expect(exported.photos[0]).not.toHaveProperty('blob');
-    expect(exported.photos[0]).toMatchObject({ width: 40, height: 30, mimeType: 'image/png', size: 10 });
+    expect(exported.photos[0]).toMatchObject({ width: 24, height: 16, mimeType: 'image/png', size: 101 });
     expect(stats(taskOf(state)).photos).toBe(0);
     expect(reportConclusion(first)).toBe('未发现异常');
   });
@@ -313,7 +315,7 @@ describe('manual reinspection of damaged records', () => {
     const original = taskOf(state);
     original.stepRecords[3].draft = { note: '当前草稿' };
     state.template.steps[1].title = '新模板';
-    const request = command({ type: 'reinspect', ...current(state), expectedRevision: original.revision, confirmed: true });
+    const request = command({ type: 'reinspect', assigneeId: 'worker-zhang', ...current(state), expectedRevision: original.revision, confirmed: true });
     const next = applyCommand(state, request, now);
     expect(next.tasks).toHaveLength(2);
     const [held, fresh] = next.tasks;
@@ -341,7 +343,7 @@ describe('manual reinspection of damaged records', () => {
 
   it('refuses a healthy task, a broken current photo, outdated confirmation and an unconfirmed request', () => {
     const state = addPhoto(finishCheck(photoStep()));
-    const request = { type: 'reinspect' as const, ...current(state), expectedRevision: taskOf(state).revision, confirmed: true };
+    const request = { type: 'reinspect' as const, assigneeId: 'worker-zhang', ...current(state), expectedRevision: taskOf(state).revision, confirmed: true };
     expect(() => run(state, request)).toThrow('已提交');
     state.photos.pop();
     expect(() => run(state, request)).toThrow('已提交');
@@ -365,9 +367,17 @@ it('requires fresh checks and omits the earlier engineer on a scheduled reinspec
   state = run(state, { type: 'complete', ...current(state), draft: { confirmed: true, assetCode: taskOf(state).assetSnapshot.code } });
   state = run(addPhoto(state), { type: 'complete', ...current(state), draft: { result: 'normal', readings: { 'value-1': '自动' } } });
   state.photos.shift();
-  const next = run(state, { type: 'reinspect', ...current(state), expectedRevision: taskOf(state).revision, confirmed: true });
+  const request = { type: 'reinspect' as const, assigneeId: 'worker-li', ...current(state), expectedRevision: taskOf(state).revision, confirmed: true };
+  expect(() => run(state, request)).toThrow('巡检日期');
+  const newShift = { date: '2026-12-19', time: '03:00', shift: '夜班' as const };
+  expect(() => run(state, { ...request, schedule: { ...newShift, date: '2026-02-31' } })).toThrow('巡检日期');
+  expect(() => run(state, { ...request, assigneeId: '', schedule: newShift })).toThrow('执行人');
+  const next = run(state, { ...request, schedule: newShift });
   expect(next.tasks[0].schedule).toEqual(schedule);
-  expect(next.tasks[1].schedule).toEqual({ date: schedule.date, time: schedule.time, shift: schedule.shift });
+  expect(next.tasks[0].assigneeSnapshot.id).toBe('worker-zhang');
+  expect(next.tasks[1].assigneeSnapshot.id).toBe('worker-li');
+  expect(next.tasks[1].schedule).toEqual(newShift);
+  expect(next.tasks[1].requiredPhotoStepIds).toEqual(['diesel-01']);
   expect(next.tasks[1].stepRecords[1].draft).toEqual({});
 });
 
@@ -378,4 +388,62 @@ it('refuses fake Blobs in new captures and when reviewing stored photos', () => 
   const review = finishCheck(finishCheck(finishCheck(state)));
   review.photos[0].blob = fake;
   expect(() => run(review, { type: 'complete', ...current(review), draft: { confirmed: true } })).toThrow('第 2 步');
+});
+
+it('tracks every missing step across rechecks and restores build 4 assignments without changing the catalog', () => {
+  const schedule = { date: '2026-12-19', time: '03:00', shift: '夜班' as const };
+  const first = run(createInitialState(), { type: 'dispatch', templateId: 'chiller', assetId: 'chiller-1', assigneeId: 'worker-zhang', schedule });
+  const recheck = (state: AppState) => run(state, { type: 'reinspect', ...current(state), assigneeId: 'worker-li',
+    expectedRevision: taskOf(state).revision, confirmed: true, schedule });
+  const start = (state: AppState) => {
+    const running = run(state, { type: 'start', taskId: taskOf(state).id });
+    return run(running, { type: 'complete', ...current(running), draft: { assetCode: taskOf(state).assetSnapshot.code, confirmed: true } });
+  };
+  const standby = (state: AppState) => run(state, { type: 'complete', ...current(state), draft: { result: 'standby', note: '备用机' } });
+  let broken = start(first);
+  broken = standby(addPhoto(broken));
+  broken = standby(broken);
+  broken = standby(addPhoto(broken));
+  broken.photos = [];
+  const second = recheck(broken);
+  const fresh = taskOf(second);
+  expect(fresh.requiredPhotoStepIds).toEqual(['chiller-01', 'chiller-03']);
+  expect(fresh.templateSnapshot).toEqual(taskOf(first).templateSnapshot);
+  const payload = toAndroidTaskDispatch(fresh).payload;
+  expect(payload.recheckOf).toBe(taskOf(first).id);
+  expect(payload.requiredPhotoStepIds).toEqual(['chiller-01', 'chiller-03']);
+  expect(payload.steps[1].requirements.minPhotos).toBe(0);
+  const legacy = { ...second, tasks: [second.tasks[0], { ...fresh, requiredPhotoStepIds: undefined }] };
+  const restored = migrateCatalog(legacy);
+  expect(taskOf(restored).requiredPhotoStepIds).toEqual(fresh.requiredPhotoStepIds);
+  expect(migrateCatalog(restored)).toBe(restored);
+  const firstStep = start(restored);
+  expect(() => standby(firstStep)).toThrow('至少 1 张照片');
+  const thirdStep = standby(standby(addPhoto(firstStep)));
+  expect(() => standby(thirdStep)).toThrow('至少 1 张照片');
+  // The first image is lost again before the operator reaches the original third obligation.
+  const another = recheck({ ...thirdStep, photos: [] });
+  expect(taskOf(another).reinspectionOf).toBe(fresh.id);
+  expect(taskOf(another).requiredPhotoStepIds).toEqual(['chiller-01', 'chiller-03']);
+});
+
+it('clearly distinguishes all-exempt and partially inspected checks in exported reports', () => {
+  const schedule = { date: '2026-12-19', time: '03:00', shift: '夜班' as const };
+  const issued = run(createInitialState(), { type: 'dispatch', templateId: 'chiller', assetId: 'chiller-1', assigneeId: 'worker-li', schedule });
+  const running = run(issued, { type: 'start', taskId: taskOf(issued).id });
+  const verified = run(running, { type: 'complete', ...current(running), draft: { assetCode: taskOf(running).assetSnapshot.code, confirmed: true } });
+  function report(first: 'standby' | 'normal' | 'abnormal') {
+    let state = verified;
+    for (const step of taskOf(verified).templateSnapshot.steps.slice(1, -1)) {
+      const result = step.id === 'chiller-01' ? first : 'standby';
+      state = run(state, { type: 'complete', ...current(state), draft: {
+        result, note: result === 'standby' ? '设备备用' : result === 'abnormal' ? '异响' : '',
+      } });
+    }
+    state = run(state, { type: 'complete', ...current(state), draft: { confirmed: true } });
+    return exportRecord(state, taskOf(state));
+  }
+  expect(report('standby')).toMatchObject({ coverage: { exempt: 9, checked: 0 }, conclusion: '全部免测，未作判定' });
+  expect(report('normal')).toMatchObject({ coverage: { exempt: 8, checked: 1 }, conclusion: '已检项未发现异常' });
+  expect(report('abnormal').conclusion).toBe('发现异常');
 });

@@ -80,6 +80,13 @@ object EvidenceArchive {
     /** No external identifier is ever used as a member path. Write to an unpublished destination. */
     fun write(report: InspectionReport, output: OutputStream, resolve: (PhotoUploadPayload) -> File) {
         val seen = mutableSetOf<String>()
+        report.requiredPhotoStepIds?.let { targets ->
+            require(!report.recheckOf.isNullOrBlank() && report.recheckOf != report.taskId &&
+                targets.isNotEmpty() && targets.distinct().size == targets.size &&
+                targets.all { id -> report.steps.singleOrNull { it.step.id == id }?.photos?.isNotEmpty() == true }) {
+                "复检原单或指定步骤的补拍照片缺失"
+            }
+        }
         val items = mutableListOf<Map<String, Any>>()
         val json = InspectionReportCodec.encode(report).toByteArray()
         ZipOutputStream(output.buffered()).use { zip ->

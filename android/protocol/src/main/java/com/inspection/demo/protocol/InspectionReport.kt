@@ -27,6 +27,7 @@ data class InspectionReport(
     val standbyStepCount: Int = steps.count { it.completion?.result == "standby" },
     val notApplicableStepCount: Int = steps.count { it.completion?.result == "not_applicable" },
     val recheckOf: String? = null,
+    val requiredPhotoStepIds: List<String>? = null,
 )
 
 data class InspectionReportStep(
@@ -49,6 +50,9 @@ object InspectionReportBuilder {
         require(mode in setOf("local", "phone")) { "任务来源无效" }
         val reportSteps = task.steps.map { step ->
             val completion = completions[step.id]
+            if (completion != null && step.id in task.requiredPhotoStepIds.orEmpty()) {
+                require(completion.photoIds.size >= task.minPhotosFor(step)) { "复检缺少指定步骤的照片" }
+            }
             InspectionReportStep(
                 step = step,
                 completion = completion,
@@ -75,6 +79,8 @@ object InspectionReportBuilder {
             steps = reportSteps,
             mode = mode,
             demo = task.demo != false,
+            recheckOf = task.recheckOf,
+            requiredPhotoStepIds = task.requiredPhotoStepIds,
         )
     }
 }
@@ -87,7 +93,7 @@ object InspectionReportCodec {
     /** v1 server uses extra="forbid". Local archives retain all extended fields. */
     fun encodeForUpload(report: InspectionReport): String {
         val wire = ProtocolCodec.json(report)
-        listOf("mode", "demo", "recheckOf", "abnormalStepCount", "shutdownStepCount", "standbyStepCount", "notApplicableStepCount")
+        listOf("mode", "demo", "recheckOf", "requiredPhotoStepIds", "abnormalStepCount", "shutdownStepCount", "standbyStepCount", "notApplicableStepCount")
             .forEach(wire::remove)
         wire.getAsJsonObject("schedule")?.remove("engineer")
         wire.getAsJsonArray("steps").forEach { it.asJsonObject.getAsJsonObject("completion")?.remove("requestId") }

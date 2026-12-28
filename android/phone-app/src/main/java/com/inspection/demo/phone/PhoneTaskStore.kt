@@ -60,6 +60,8 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         val lastDraftAt: Long = 0L,
         // Set only on first receipt from the authenticated task channel, outside the wire envelope.
         val issuer: String? = null,
+        // Present during a pending server return and in the immutable returned history.
+        val returnReason: String? = null,
     ) {
         val id get() = checkNotNull(envelope.taskId)
         val task get() = ProtocolCodec.payload(envelope, TaskDispatchPayload::class.java) as TaskDispatchPayload
@@ -109,6 +111,8 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
                 TaskGuard.validateStepDraft(task, draft, completedStepIds).isEmpty() &&
                 draft.photoIds.all { photoMetadata[it]?.stepId == key }
         })
+        if (returnReason != null) check(returnReason.isNotBlank() && returnReason.length <= 200 &&
+            completedStepIds.size < task.steps.size)
         check(delivery == null || delivery in setOf("pending", "accepted", "rejected"))
         return this
     }
@@ -194,7 +198,11 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         check(history.find(snapshot.id)?.completedAtEpochMs == null)
         active.saveActive(TaskSnapshotEntity(taskId = snapshot.id, stateJson = raw, updatedAt = now))
         history.upsert(TaskHistoryEntity(
-            snapshot.id, raw, if (done) "completed" else "in_progress",
+            snapshot.id, raw, when {
+                done -> "completed"
+                snapshot.returnReason != null -> "returning"
+                else -> "in_progress"
+            },
             snapshot.createdAtEpochMs, now, now.takeIf { done },
         ))
         if (done) enqueueReport(snapshot, now, migrating)
@@ -207,6 +215,56 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         val row = InspectionSyncEntry(snapshot.id, snapshot.id, report, now,
             serverBinding = snapshot.issuer?.let { ReportOrigin.binding(it, snapshot.id, report) })
         check(queue.insert(SyncQueueEntity.fromProtocol(row)) != -1L || migrating)
+    }
+
+    internal data class ReturnCandidate(
+        val taskId: String, val asset: String, val progress: Int, val issuer: String?, val pendingReason: String?,
+    )
+
+    /** Do not require damaged photos to be readable to terminate an incomplete assignment. */
+    internal suspend fun returnCandidate(): ReturnCandidate? = transaction { row ->
+        if (row == null || row.completedStepIds.size == row.task.steps.size) return@transaction null
+        ReturnCandidate(row.id, row.task.asset.name, row.completedStepIds.size, row.issuer, row.returnReason)
+    }
+
+    /** An unconfirmed server operation must survive process death, blocking edits and dispatch. */
+    internal suspend fun requestReturn(taskId: String, reason: String, endpoint: String? = null) = mutate { row ->
+        if (row?.id != taskId || row.completedStepIds.size == row.task.steps.size)
+            return@mutate CompletionResult(false, "任务已切换或已完成")
+        if (reason.isBlank() || reason.length > 200 || '\u0000' in reason)
+            return@mutate CompletionResult(false, "请填写退单原因，限 200 字")
+        if (row.issuer != null && endpoint?.let(ReportOrigin::issuer) != row.issuer)
+            return@mutate CompletionResult(false, "请连接原派单服务再退单")
+        if (row.returnReason != null && row.returnReason != reason)
+            return@mutate CompletionResult(false, "退单申请已保存，请重试原申请")
+        val frozen = row.copy(returnReason = reason)
+        if (row.issuer == null) archiveReturn(frozen) else if (row.returnReason == null) persist(frozen)
+        CompletionResult(true)
+    }
+
+    /** Called only with a validated receipt from the original server, including administrative returns. */
+    internal suspend fun confirmServerReturn(taskId: String, endpoint: String) = mutate { row ->
+        if (row?.id != taskId || row.issuer == null || ReportOrigin.issuer(endpoint) != row.issuer ||
+            row.completedStepIds.size == row.task.steps.size)
+            return@mutate CompletionResult(false, "退单回执与当前任务不匹配")
+        archiveReturn(row.copy(returnReason = row.returnReason ?: "管理台已退单"))
+        CompletionResult(true)
+    }
+
+    private suspend fun archiveReturn(frozen: Snapshot) {
+        frozen.checked(frozen.id)
+        val previous = checkNotNull(history.find(frozen.id))
+        check(previous.status in setOf("in_progress", "returning") && previous.completedAtEpochMs == null)
+        check(queue.find(frozen.id) == null && frozen.returnReason != null)
+        val raw = gson.toJson(frozen)
+        check(raw.toByteArray().size < MAX_ROW_BYTES)
+        history.upsert(previous.copy(stateJson = raw, status = "returned", updatedAtEpochMs = System.currentTimeMillis()))
+        active.clearActive()
+    }
+
+    internal suspend fun returnedReason(taskId: String): String? = withContext(Dispatchers.IO) {
+        val record = history.find(taskId)?.takeIf { it.status == "returned" } ?: return@withContext null
+        parse(record.stateJson, taskId).returnReason
     }
 
     /** Local, shared and file-imported tasks cannot supply their own upload destination. */
@@ -229,6 +287,8 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         if (errors.isNotEmpty()) return@mutate CompletionResult(false, errors.joinToString("；"))
         val known = history.find(taskId)
         if (known != null) {
+            if (known.status in setOf("returned", "returning"))
+                return@mutate CompletionResult(false, "该任务正在退回或已退回，不可再次下发")
             val original = parse(known.stateJson, taskId)
             if (issuer != null && issuer != original.issuer) {
                 return@mutate CompletionResult(false, "同编号任务来自其他来源，禁止更改原归档地址")
@@ -252,7 +312,7 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
     }
 
     suspend fun markDelivery(taskId: String, delivery: String) = mutate { current ->
-        if (current?.id != taskId || current.completedStepIds.isNotEmpty()) return@mutate CompletionResult(false)
+        if (current?.id != taskId || current.returnReason != null || current.completedStepIds.isNotEmpty()) return@mutate CompletionResult(false)
         if (current.delivery != delivery) persist(current.copy(delivery = delivery))
         CompletionResult(true)
     }
@@ -268,6 +328,7 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
                 }
             }
         }
+        if (snapshot.returnReason != null) return@mutate CompletionResult(false, "任务正在退回")
         val id = completion.expectedStepId
         val previous = snapshot.completions[id]
         if (previous != null) {
@@ -299,6 +360,7 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
 
     suspend fun markStepDraft(taskId: String, draft: StepDraftPayload, issuedAt: Long = 0L) = mutate { current ->
         if (current?.id != taskId) return@mutate CompletionResult(false, "任务不存在或已切换")
+        if (current.returnReason != null) return@mutate CompletionResult(false, "任务正在退回")
         val errors = TaskGuard.validateStepDraft(current.task, draft, current.completedStepIds)
         if (errors.isNotEmpty()) return@mutate CompletionResult(false, errors.joinToString("；"))
         if (draft.expectedStepId in current.completedStepIds) return@mutate CompletionResult(true)
@@ -314,6 +376,7 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         val snapshot = current?.takeIf { it.id == taskId }
             ?: history.find(taskId)?.let { parse(it.stateJson, taskId) }
             ?: return@mutate CompletionResult(false, "任务不存在")
+        if (snapshot.returnReason != null) return@mutate CompletionResult(false, "任务正在退回或已退回")
         val errors = TaskGuard.validatePhotoMetadata(snapshot.task, photo, snapshot.completedStepIds, snapshot.photoMetadata)
         if (errors.isNotEmpty()) return@mutate CompletionResult(false, errors.joinToString("；"))
         val known = snapshot.photoMetadata[photo.photoId]
@@ -341,13 +404,13 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
     }
 
     internal suspend fun photoBinding(): Pair<String, String>? = transaction { row ->
-        row?.task?.steps?.getOrNull(row.completedStepIds.size)?.let { row.id to it.id }
+        row?.takeIf { it.returnReason == null }?.task?.steps?.getOrNull(row.completedStepIds.size)?.let { row.id to it.id }
     }
 
     suspend fun load(taskId: String? = null): State? = transaction { active ->
         val row = if (taskId == null || taskId == active?.id) active
             else history.find(taskId)?.let { parse(it.stateJson, taskId) }
-        row?.apply { verifyPhotos(photoIds) }?.state()
+        row?.takeIf { it.returnReason == null }?.apply { verifyPhotos(photoIds) }?.state()
     }
 
     suspend fun loadHistory(): List<HistoryRecord> = transaction {

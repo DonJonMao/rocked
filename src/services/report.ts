@@ -1,4 +1,5 @@
 import { linkedPhotos, photoIssue, usablePhoto } from '../domain/evidence';
+import { isInactive } from '../domain/readings';
 import type { AppState, EvidencePhoto, Task } from '../domain/types';
 
 export function stats(task: Task, rows?: EvidencePhoto[]) {
@@ -10,9 +11,20 @@ export function stats(task: Task, rows?: EvidencePhoto[]) {
   return { completed, total, photos, abnormal, percent: total ? Math.round(completed / total * 100) : 0 };
 }
 
+/** Count internal checks only, excluding device verification and final submission. */
+export function inspectionCoverage(task: Task) {
+  const checks = task.stepRecords.filter((record, index) =>
+    record.status === 'completed' && task.templateSnapshot.steps[index]?.type === 'photo_check');
+  const exempt = checks.filter(record => isInactive(record.draft.result)).length;
+  return { checked: checks.length - exempt, exempt };
+}
+
 export function reportConclusion(task: Task): string {
   if (stats(task).abnormal > 0) return '发现异常';
-  return task.status === 'completed' ? '未发现异常' : '巡检尚未完成';
+  if (task.status !== 'completed') return '巡检尚未完成';
+  const { checked, exempt } = inspectionCoverage(task);
+  if (exempt && !checked) return '全部免测，未作判定';
+  return exempt ? '已检项未发现异常' : '未发现异常';
 }
 
 /** Export durable data only. Blob bytes stay in IndexedDB; URLs are never persisted. */
@@ -24,12 +36,13 @@ export function exportRecord(state: AppState, task: Task) {
     schemaVersion: 1,
     task: structuredClone(task),
     statistics: stats(task, state.photos),
+    coverage: inspectionCoverage(task),
     conclusion: reportConclusion(task),
     photos: linkedPhotos(task, state.photos).map((photo) => ({
       id: photo.id, taskId: photo.taskId, stepId: photo.stepId,
       source: photo.source, isDemo: photo.isDemo, name: photo.name,
       width: photo.width, height: photo.height, addedAt: photo.addedAt,
-      mimeType: photo.blob.type, size: photo.blob.size,
+      mimeType: photo.blob.type, size: photo.blob.size, sha256: photo.sha256,
     })),
     events: state.events.filter((event) => event.taskId === task.id).map((event) => ({ ...event })),
   };

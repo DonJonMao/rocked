@@ -1,8 +1,16 @@
 import { Blob as NodeBlob } from 'node:buffer';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { webcrypto } from 'node:crypto';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { IndexedDbRepository } from '../../src/repositories/indexedDb';
 import { InspectionService } from '../../src/services/inspectionService';
 import type { AppState, Command, EvidencePhoto } from '../../src/domain/types';
+
+const png = readFileSync('protocol/photo-0001.png');
+beforeEach(() => {
+  vi.stubGlobal('crypto', webcrypto);
+  vi.stubGlobal('createImageBitmap', async () => ({ width: 24, height: 16, close() {} }));
+});
 
 type Input = Command extends infer C ? C extends Command ? Omit<C, 'commandId'> : never : never;
 let sequence = 0;
@@ -22,10 +30,11 @@ async function atPhotoStep(service: InspectionService): Promise<AppState> {
 }
 function photo(state: AppState): EvidencePhoto {
   return { id: `image-${++sequence}`, taskId: state.tasks[0].id, stepId: state.tasks[0].currentStepId,
-    source: 'upload', isDemo: false, blob: new NodeBlob(['durable bytes'], { type: 'image/png' }) as unknown as Blob,
-    width: 40, height: 30, name: 'test.png', addedAt: new Date().toISOString() };
+    source: 'upload', isDemo: false, blob: new NodeBlob([png], { type: 'image/png' }) as unknown as Blob,
+    width: 24, height: 16, name: 'test.png', addedAt: new Date().toISOString() };
 }
 afterEach(async () => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   await Promise.all(repositories.splice(0).map((repository) => repository.close()));
 });
@@ -42,8 +51,8 @@ describe('IndexedDB command transactions and reload recovery', () => {
     const recovered = await setup(first.name).service.init();
     expect(recovered.tasks).toEqual(state.tasks);
     expect(recovered.events).toEqual(state.events);
-    expect(recovered.photos[0].blob.size).toBe(13);
-    expect(await recovered.photos[0].blob.text()).toBe('durable bytes');
+    expect(recovered.photos[0].blob.size).toBe(png.length);
+    expect(Buffer.from(await recovered.photos[0].blob.arrayBuffer())).toEqual(png);
     expect(recovered.photos[0].stepId).toBe('check-cabinet');
     expect(recovered.tasks[0].stepRecords[1].photoIds).toEqual([attachment.id]);
     expect(recovered.tasks[0].status).toBe('paused');
@@ -149,7 +158,7 @@ describe('IndexedDB command transactions and reload recovery', () => {
     const unchanged = await service.init();
     expect(unchanged.tasks).toEqual(state.tasks);
     expect(unchanged.events).toEqual(state.events);
-    expect(await unchanged.photos[0].blob.text()).toBe('durable bytes');
+    expect(Buffer.from(await unchanged.photos[0].blob.arrayBuffer())).toEqual(png);
     expect(unchanged.processedCommandIds).not.toContain(remove.commandId);
     const retried = await service.execute(remove);
     expect(retried.photos).toHaveLength(0);
@@ -177,7 +186,7 @@ describe('IndexedDB command transactions and reload recovery', () => {
     expect(unchanged.tasks).toEqual(state.tasks);
     expect(unchanged.events).toEqual(state.events);
     expect(unchanged.photos).toHaveLength(1);
-    expect(await unchanged.photos[0].blob.text()).toBe('durable bytes');
+    expect(Buffer.from(await unchanged.photos[0].blob.arrayBuffer())).toEqual(png);
     const retried = await service.execute(reset);
     expect(retried.template.name).toBe('机柜例行巡检');
     expect(retried.tasks).toHaveLength(0);
@@ -195,7 +204,7 @@ it('commits both reinspection records and their audit entries atomically across 
   await first.service.execute(command({ type: 'addPhoto', taskId, expectedStepId: evidence.stepId, photo: evidence }));
   await first.service.execute(command({ type: 'complete', taskId, expectedStepId: evidence.stepId, draft: { result: 'normal' } }));
   const damaged = await first.repository.mutate(prev => ({ ...prev, photos: [] }));
-  const request = command({ type: 'reinspect', taskId, expectedStepId: damaged.tasks[0].currentStepId,
+  const request = command({ type: 'reinspect', assigneeId: 'worker-zhang', taskId, expectedStepId: damaged.tasks[0].currentStepId,
     expectedRevision: damaged.tasks[0].revision, confirmed: true });
   const put = IDBObjectStore.prototype.put;
   const fail = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args) {

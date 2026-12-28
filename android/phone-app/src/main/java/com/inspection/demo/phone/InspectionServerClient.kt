@@ -153,13 +153,38 @@ internal object InspectionServerClient {
         }.getOrElse { ReportUploadResult.Retry(it.message.orEmpty()) }
     }
 
+    /** GET reconciles an administrative return. POST repeats a saved return after a lost receipt. */
+    suspend fun taskStatus(
+        endpoint: String, token: String, taskId: String, returnReason: String? = null,
+        enforceHttps: Boolean = true,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(safeId.matches(taskId) && token.isNotBlank())
+            val base = reportEndpoint(endpoint, enforceHttps).removeSuffix("/reports") + "/tasks/$taskId"
+            val (result, body) = if (returnReason == null) {
+                request("$base/status", token, "GET")
+            } else {
+                require(returnReason.isNotBlank() && returnReason.length <= 200)
+                request("$base/return", token, "POST", "application/json",
+                    Gson().toJson(mapOf("reason" to returnReason)).toByteArray(), readReply = true)
+            }
+            check(result is ReportUploadResult.Success) { failureReason(result) }
+            val reply = JsonParser.parseString(body).asJsonObject
+            check(reply.get("id")?.asString == taskId) { "退单回执编号不一致" }
+            val status = reply.get("status").asString
+            check(status in setOf("queued", "received", "completed", "returned"))
+            check(returnReason == null || status == "returned") { "服务器尚未确认退单" }
+            status
+        }
+    }
+
     private fun failureReason(result: ReportUploadResult) = when (result) {
         ReportUploadResult.Success -> ""
         is ReportUploadResult.Retry -> result.reason
         is ReportUploadResult.PermanentFailure -> result.reason
     }
 
-    private fun request(url: String, token: String, method: String, mime: String? = null, bytes: ByteArray? = null): Pair<ReportUploadResult, String> = runCatching {
+    private fun request(url: String, token: String, method: String, mime: String? = null, bytes: ByteArray? = null, readReply: Boolean = false): Pair<ReportUploadResult, String> = runCatching {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 10_000
@@ -179,7 +204,7 @@ internal object InspectionServerClient {
             if (bytes != null) connection.outputStream.use { output -> output.write(bytes) }
             else if (method == "POST") connection.outputStream.close()
             val status = connection.responseCode
-            val body = if (method == "GET" && status in 200..299)
+            val body = if ((readReply || method == "GET") && status in 200..299)
                 connection.inputStream?.use(TaskDispatchFileParser::read).orEmpty() else ""
             val result = when (ReportSyncPolicy.classifyHttpStatus(status)) {
                 ReportSyncPolicy.Disposition.SUCCESS -> ReportUploadResult.Success

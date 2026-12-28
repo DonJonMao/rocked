@@ -28,6 +28,17 @@ class Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class TaskReturn(Model):
+    reason: str = Field(min_length=1, max_length=200)
+
+    @field_validator("reason")
+    @classmethod
+    def nonempty(cls, value):
+        if not value.strip() or "\x00" in value:
+            raise ValueError("请填写退单原因")
+        return value.strip()
+
+
 class Source(Model):
     file: str
     page: int

@@ -4,7 +4,7 @@ import { fieldStandard, isInactive, outOfRange } from '../domain/readings';
 export function ReadingFields({ step, draft, onChange }: { step: StepDefinition; draft: Draft; onChange: (draft: Draft) => void }) {
   if (!step.fields?.length) return null;
   const inactive = isInactive(draft.result);
-  return <div className="reading-fields">{inactive && <p className="reading-hint">当前状态免填读数，请在备注中说明原因。已有读数保留为现场记录。</p>}{step.fields.map(field => {
+  return <div className="reading-fields">{inactive && <p className="reading-hint">当前状态免填读数，请在备注中说明原因。原输入仅留存，不参与判断。</p>}{step.fields.map(field => {
     const value = draft.readings?.[field.id] ?? '';
     const invalid = !inactive && outOfRange(field, value);
     // Native number inputs strip whitespace and can silently rewrite a leading plus or exponent.
@@ -18,5 +18,15 @@ export function ReadingFields({ step, draft, onChange }: { step: StepDefinition;
 
 export function ReadingSummary({ step, draft }: { step: StepDefinition; draft: Draft }) {
   if (!step.fields?.length) return null;
-  return <div className="reading-summary">{step.fields.map(field => <div key={field.id}><strong>{field.label}</strong><span>{draft.readings?.[field.id] || (isInactive(draft.result) ? '免填' : '未填写')} {draft.readings?.[field.id] ? field.unit : ''}</span><small>标准：{fieldStandard(field)}{draft.readings?.[field.id] && outOfRange(field, draft.readings[field.id]) ? ' · 不符合标准' : ''}</small></div>)}</div>;
+  const exempt = isInactive(draft.result);
+  return <div className="reading-summary">{step.fields.map(field => {
+    const value = draft.readings?.[field.id];
+    return <div key={field.id}>
+      <strong>{field.label}</strong>
+      <span>{exempt ? '免测' : value ? `${value} ${field.unit ?? ''}` : '未填写'}</span>
+      <small>{exempt && value
+        ? `原输入「${value}」仅留存，不参与判断`
+        : `标准：${fieldStandard(field)}${!exempt && outOfRange(field, value) ? ' · 不符合标准' : ''}`}</small>
+    </div>;
+  })}</div>;
 }

@@ -305,7 +305,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun configure(template: Building4Catalog.TemplateOption, asset: Building4Catalog.AssetOption) {
+    private fun configure(
+        template: Building4Catalog.TemplateOption,
+        asset: Building4Catalog.AssetOption,
+        prior: Job? = null,
+        missing: Set<String> = emptySet(),
+    ) {
         val id = "glass-" + uuid()
         var date = LocalDate.now().toString()
         var time: String? = null
@@ -313,7 +318,11 @@ class MainActivity : Activity() {
         var user: InspectionAssignee? = null
         var engineer: String? = null
         val people = catalog.listAssignees()
-        val slots = catalog.listTimeSlots(template.id)
+        // A reinspection uses the original asset and task snapshot. Only its staffing
+        // and schedule are selected anew, even if the installed templates changed.
+        val slots = prior?.task?.template?.timeSlots ?: catalog.listTimeSlots(template.id)
+        val engineerAllowed = if (prior == null) catalog.supportsEngineer(template.id)
+            else prior.task.template.source?.page == 1
         val shifts = listOf("白班", "夜班")
         fun show(focus: Int = 0, confirm: Boolean = false) {
             if (confirm && !runCatching { LocalDate.parse(date).year in 1..9999 }.getOrDefault(false)) {
@@ -322,18 +331,19 @@ class MainActivity : Activity() {
                 return
             }
             if (confirm && time != null && shift != null && user != null) {
-                val task = catalog.loadTask(template.id, asset.id, id, checkNotNull(user),
-                    InspectionSchedule(date, checkNotNull(time), shift, engineer))
-                val proposed = Job(id, task, true)
-                val summary = "${asset.name} · ${asset.code}\n${asset.location}\n$date  $time  $shift\n执行人 ${task.assignee.name}"
-                screen.show("核对建单 · ${proposed.demo}", summary, buildList {
+                val schedule = InspectionSchedule(date, checkNotNull(time), shift, engineer)
+                val proposed = prior?.recheck(checkNotNull(user), schedule, id, missing)
+                    ?: Job(id, catalog.loadTask(template.id, asset.id, id, checkNotNull(user), schedule), true)
+                val summary = "${asset.name} · ${asset.code}\n${asset.location}\n$date  $time  $shift\n执行人 ${proposed.task.assignee.name}"
+                val title = if (prior == null) "核对建单" else "核对复检"
+                screen.show("$title · ${proposed.demo}", summary, buildList {
                     add(Action("返回修改") { show() })
                     add(Action("查看完整信息") { readPages(screen, "建单信息", details(proposed)) { show(confirm = true) } })
-                    if (catalog.supportsEngineer(template.id)) add(Action("值班工程师  ${engineer ?: "选填"}") {
+                    if (engineerAllowed) add(Action("值班工程师  ${engineer ?: "选填"}") {
                         choose("值班工程师", "姓名不表示签字或审批", listOf("不填写") + people.map { it.name },
                             { show(confirm = true) }) { engineer = people.getOrNull(it - 1)?.name; show(confirm = true) }
                     })
-                    add(Action("创建并开始巡检") { persist(proposed) })
+                    add(Action(if (prior == null) "创建并开始巡检" else "创建并开始复检") { persist(proposed) })
                 }) { show() }
                 return
             }
@@ -342,7 +352,15 @@ class MainActivity : Activity() {
                     TempleEditor(screen, "实际日历日期", "date", date, { value, again -> date = value; again() }) { show() }.open()
                 },
                 Action("时段  ${time ?: "请选择"}") {
-                    choose("计划时段", "03:00 按实际日历日记录", slots, { show(1) }) { time = slots[it]; show(2) }
+                    if (slots.isNotEmpty()) {
+                        choose("计划时段", "03:00 按实际日历日记录", slots, { show(1) }) { time = slots[it]; show(2) }
+                    } else {
+                        TempleEditor(screen, "复检时段 HH:mm", "time", time.orEmpty(),
+                            { value, again -> time = value; again() }) {
+                            if (StepValidator.timePattern.matches(time.orEmpty())) show(2)
+                            else { time = null; show(1); screen.error("请输入时段 HH:mm") }
+                        }.open()
+                    }
                 },
                 Action("班次  ${shift ?: "请选择"}") {
                     choose("选择班次", date, shifts, { show(2) }) { shift = shifts[it]; show(3) }
@@ -351,7 +369,7 @@ class MainActivity : Activity() {
                     choose("选择执行人", asset.name, people.map { it.name }, { show(3) }) { user = people[it]; show(4, confirm = true) }
                 },
             )
-            if (catalog.supportsEngineer(template.id)) actions += Action("值班工程师  ${engineer ?: "选填"}") {
+            if (engineerAllowed) actions += Action("值班工程师  ${engineer ?: "选填"}") {
                 choose("值班工程师", "仅记录姓名，不表示签字或审批", listOf("不填写") + people.map { it.name },
                     { show(4) }) { engineer = people.getOrNull(it - 1)?.name; show(5) }
             }
@@ -363,8 +381,9 @@ class MainActivity : Activity() {
                     else -> show(confirm = true)
                 }
             }
-            screen.show("本机 · ${template.name}", "${asset.name}  ${asset.code}\n${asset.location}\n$date  ${time.orEmpty()} ${shift.orEmpty()}",
-                actions, focus, onBack = ::templates)
+            val mode = if (prior == null) "本机" else "复检"
+            screen.show("$mode · ${template.name}", "${asset.name}  ${asset.code}\n${asset.location}\n$date  ${time.orEmpty()} ${shift.orEmpty()}",
+                actions, focus, onBack = if (prior == null) ::templates else ::reports)
         }
         show()
     }
@@ -372,6 +391,7 @@ class MainActivity : Activity() {
     internal fun connection() = link ?: RokidGlassTransport(applicationContext).apply {
         onStatus = { msg -> main.post { if (!closed && !screen.busy) screen.status(msg) } }
         onDispatch = { envelope -> event { accept(envelope) } }
+        onTaskReturn = { id, reason -> event { returnTask(id, reason) } }
         onStepAck = { id, ack -> event { stepAck(id, ack) } }
         onPhotoAck = { id, ack -> event { photoAck(id, ack) } }
         onTaskComplete = { id, terminal -> event {
@@ -382,7 +402,7 @@ class MainActivity : Activity() {
             }
         } }
         onReady = { event {
-            job?.takeIf { !it.local && it.finished == null }?.let { saved ->
+            job?.takeIf { !it.local && it.active }?.let { saved ->
                 when {
                     !saved.started -> sendTaskAck(saved.id)
                     saved.paused -> sendTaskPause(saved.id)
@@ -404,6 +424,24 @@ class MainActivity : Activity() {
         if (permissions.isEmpty()) connection().initialize() else requestPermissions(permissions.toTypedArray(), PHONE_PERMISSION)
     }
 
+    private fun returnTask(id: String, reason: String) {
+        // A return can arrive before delivery or after a different job has started.
+        // Persist the task-specific decision first. Never ACK it as a new dispatch.
+        io("核对退单…", { store.returnRemote(id, reason) }, {
+            screen.error("退单未保存，请从手机重发退单")
+        }) { returned ->
+            if (returned != null && job?.let { it.id == id && !it.local && it.active } == true) {
+                main.removeCallbacks(timeout)
+                returned.sending.forEach(relay::stop)
+                stopCamera()
+                history.add(0, returned)
+                job = null
+                home()
+                screen.status("手机已退单，记录已保留")
+            }
+        }
+    }
+
     internal fun accept(envelope: ProtocolEnvelope) {
         if (restoring) return
         val id = envelope.taskId ?: return
@@ -414,6 +452,7 @@ class MainActivity : Activity() {
         val existing = (history + listOfNotNull(job)).find { it.id == id }
         val reason = when {
             task == null -> "无效派单"
+            existing?.stopped?.status == "returned" -> "任务已退回"
             existing != null -> if (!existing.local && existing.task == task) null else "同一任务编号内容冲突"
             !receiving || job != null -> "已有任务或未进入接收页"
             else -> catalog.validateImportedTask(task).firstOrNull()
@@ -423,8 +462,11 @@ class MainActivity : Activity() {
             return
         }
         persist(Job(id, checkNotNull(task), false), {
-            screen.error("未能保存手机任务，请重试")
-            link?.sendTaskAck(id, false, "眼镜存储暂不可用", retryable = true)
+            io("核对派单…", { store.wasReturned(id) }) { returned ->
+                val message = if (returned) "任务已退回" else "未能保存手机任务，请重试"
+                screen.error(message)
+                link?.sendTaskAck(id, false, message, retryable = !returned)
+            }
         }) {
             render()
             link?.sendTaskAck(id)
@@ -448,7 +490,7 @@ class MainActivity : Activity() {
     }
 
     private fun retryPending(saved: Job, timedOut: Boolean = false) {
-        if (saved.local || saved.finished != null || saved.id != job?.id) return
+        if (saved.local || !saved.active || saved.id != job?.id) return
         val immutable = saved.recovery
         if (immutable == null && !saved.waitingTerminal) return
         main.removeCallbacks(timeout)
@@ -471,7 +513,10 @@ class MainActivity : Activity() {
             schedule?.let { "${it.date}  ${it.timeSlot}  ${it.shift.orEmpty()}" },
             schedule?.engineer?.let { "值班工程师 $it（非签字）" },
             template.source?.let { "${it.file} 第${it.page}页 ${it.section}" },
-            "${saved.mode} · ${saved.demo}", saved.id, saved.recheckOf?.let { "复检原单 $it" }).joinToString("\n")
+            "${saved.mode} · ${saved.demo}", saved.id, saved.recheckOf?.let { "复检原单 $it" },
+            requiredPhotoStepIds?.let { ids ->
+                "复检必拍：" + steps.filter { it.id in ids }.joinToString("、") { it.title }
+            }).joinToString("\n")
     }
 
     private fun render(focus: Int = 0) {
@@ -481,6 +526,10 @@ class MainActivity : Activity() {
         screen.progress("${saved.demo} · ${saved.mode}   ${saved.index}/${task.steps.size}   ${asset.name}")
         when {
             saved.finished != null -> report(saved, ::home)
+            saved.legacyRecheck -> screen.show("旧版复检需重新确认",
+                "旧单没有补拍清单。请保留此记录后，从历史报告的原单重新复检。", listOf(
+                    stopAction(saved) { render() }, Action("保存退出", ::finish)
+                ), onBack = ::finish)
             saved.pending != null || saved.waitingTerminal -> {
                 val original = saved.recovery
                 val message = if (original == null) "旧版末项详情缺失，请从原手机恢复原单并重发终态"
@@ -574,28 +623,34 @@ class MainActivity : Activity() {
     }
 
     // Close first. If the process dies before the second commit, history can start the recheck.
-    private fun startRecheck(prior: Job) {
+    private fun startRecheck(prior: Job, missing: Set<String>) {
         if (job?.active == true) { screen.error("请先处理当前任务"); return }
         job = null
         damaged = emptySet()
-        persist(prior.recheck(), {
-            stoppedReport(prior)
-            screen.error("原单已保留，复检建单失败。请检查存储后重试")
-        })
+        val template = prior.task.template
+        val asset = prior.task.asset
+        configure(Building4Catalog.TemplateOption(template.id, template.name),
+            Building4Catalog.AssetOption(asset.id, asset.name, asset.code, asset.location), prior, missing)
     }
 
     private fun confirmRecheck(saved: Job, back: () -> Unit) {
-        screen.show("重新核验与采集", "${saved.task.asset.name}\n原单只读留档为待复查。复检从核验设备开始，所有读数和照片重新采集。", listOf(
+        screen.show("重新核验与采集", "${saved.task.asset.name}\n原单只读保留。请重选日期、班次和人员。缺图项必须补拍。", listOf(
             Action("返回", back),
             Action("确认转入复检") {
-                if (saved.stopped != null) startRecheck(saved)
-                else if (saved === job && saved.canStop) {
+                if (!saved.active) {
+                    io("复核照片…", { store.missingSubmitted(saved) }) { ids ->
+                        if (ids.isEmpty() && saved.stopped == null) {
+                            back()
+                            screen.status("照片完整，无需复检")
+                        } else startRecheck(saved, ids)
+                    }
+                } else if (saved === job && saved.canStop) {
                     stopCamera()
                     io("复核照片…", { store.damaged(saved) }) { invalid ->
                         damaged = invalid
                         val ids = priorDamage(saved).toSet()
                         if (ids.isEmpty()) { render(); screen.status("请重新核对记录"); return@io }
-                        persist(saved.stop("前序照片缺失或损坏", ids)) { startRecheck(checkNotNull(job)) }
+                        persist(saved.stop("前序照片缺失或损坏", ids)) { startRecheck(checkNotNull(job), ids) }
                     }
                 }
             }
@@ -740,9 +795,11 @@ class MainActivity : Activity() {
                 old.copy(faultTime = text)
             }
         }
-        if (step.type == "photo_check" || step.requirements.minPhotos > 0) {
+        val minimum = saved.task.minPhotosFor(step)
+        if (step.type == "photo_check" || minimum > 0) {
             if (saved.capture == null) {
-                actions += Action("拍照  已有 ${saved.currentPhotos.size} · 至少 ${step.requirements.minPhotos} 张") { capture(saved) }
+                val purpose = if (step.id in saved.task.requiredPhotoStepIds.orEmpty()) "复检必拍" else "已有"
+                actions += Action("拍照  $purpose ${saved.currentPhotos.size} · 至少 $minimum 张") { capture(saved) }
             } else {
                 if (cameraRequest == null) actions += Action("重拍未完成照片") { capture(saved) }
                 actions += Action("放弃本次拍摄") {
@@ -805,8 +862,15 @@ class MainActivity : Activity() {
             add(step.title)
             payload.assetCode?.let { add("核验 $it") }
             add(step.instruction)
+            val exempt = payload.result in setOf("standby", "shutdown", "not_applicable")
             step.fields.forEach {
-                add("${readingLabel(it)}  实测 ${payload.readings[it.id]?.ifBlank { null } ?: "未填"}${it.unit.orEmpty()}")
+                val value = payload.readings[it.id]?.takeIf(String::isNotBlank)?.plus(it.unit.orEmpty())
+                val display = when {
+                    !exempt -> "实测 ${value ?: "未填"}"
+                    value == null -> "免测"
+                    else -> "免测，原输入 $value 未参与判断"
+                }
+                add("${readingLabel(it)}  $display")
             }
             payload.result?.let { add("结果  ${results[it]}") }
             payload.note?.let { add("说明  $it") }
@@ -849,27 +913,29 @@ class MainActivity : Activity() {
         "review" -> "待复查"
         "aborted" -> "中止"
         "cancelled" -> "已取消"
+        "returned" -> "已退回"
         else -> "已完成"
     }
 
     private fun stoppedReport(saved: Job) {
         val stop = checkNotNull(saved.stopped)
-        val child = (history + listOfNotNull(job)).firstOrNull { it.recheckOf == saved.id }
+        val children = (history + listOfNotNull(job?.takeIf { it.active })).filter { it.local && it.recheckOf == saved.id }
         val details = listOfNotNull(details(saved), stop.at, stop.reason,
-            child?.let { "关联复检 ${it.id}" },
+            *children.map { "关联复检 ${it.id} · ${if (it.active) "进行中" else it.statusName()}" }.toTypedArray(),
             *stop.damaged.map { saved.photoLabel(saved.photos.getValue(it)) + " 缺失或损坏" }.toTypedArray())
         screen.show("${saved.statusName()} · 只读", "${saved.task.asset.name} · ${saved.index} 项已交\n${stop.reason}\n${stop.at}", buildList {
-            add(Action("查看中止信息") { readPages(screen, saved.statusName(), details.joinToString("\n")) { stoppedReport(saved) } })
+            add(Action(if (saved.local) "查看中止信息" else "查看退单信息") { readPages(screen, saved.statusName(), details.joinToString("\n")) { stoppedReport(saved) } })
             if (saved.index > 0) add(Action("逐项查看") { records(saved) { stoppedReport(saved) } })
-            if (!saved.untouched) add(Action("查看未提交草稿") {
-                readPages(screen, "未提交", summary(saved, saved.candidate().copy(confirmed = saved.draft.confirmed, completedAt = null))) {
+            if (saved.current != null && !saved.untouched) add(Action("查看未提交草稿") {
+                val entry = saved.pending ?: saved.candidate().copy(confirmed = saved.draft.confirmed, completedAt = null)
+                readPages(screen, "未提交", summary(saved, entry)) {
                     stoppedReport(saved)
                 }
             })
             saved.currentPhotos.forEachIndexed { i, meta ->
                 add(Action("草稿照片 ${i + 1}") { showPhoto(saved, meta) { stoppedReport(saved) } })
             }
-            if (stop.status == "review" && child == null && job?.active != true && unreadable == 0) {
+            if (saved.canRecheck(history) && job?.active != true && unreadable == 0) {
                 add(Action("开始复检") { confirmRecheck(saved) { stoppedReport(saved) } })
             }
             add(Action("返回", ::reports))
@@ -892,6 +958,9 @@ class MainActivity : Activity() {
                 readPages(screen, "报告信息", details(saved) + "\n" + saved.finished.orEmpty()) { report(saved, back) }
             })
             add(Action("逐项查看") { records(saved) { report(saved, back) } })
+            if (saved.canRecheck(history) && job?.active != true && unreadable == 0) {
+                add(Action("检查缺图并复检") { confirmRecheck(saved) { report(saved, back) } })
+            }
             if (saved.report != null) add(Action("导出本单与照片") {
                 screen.show("确认导出", "仅本单，写入共享下载目录。\n现场请用受控设备，取回后清理临时副本。", listOf(
                     Action("取消") { report(saved, back) },

@@ -50,18 +50,20 @@ internal data class Job(
     val legacyCount: Int = 0,
     val serial: Long = 0,
     val stopped: StopRecord? = null,
-    val recheckOf: String? = null,
+    // Legacy local snapshots stored the link here before dispatches carried it.
+    val recheckOf: String? = task.recheckOf,
 ) {
     val current get() = task.steps.getOrNull(index)
     val active get() = finished == null && stopped == null
-    val editable get() = active && started && !paused && pending == null && current != null
+    val legacyRecheck get() = local && recheckOf != null && task.recheckOf == null
+    val editable get() = active && !legacyRecheck && started && !paused && pending == null && current != null
     val canStop get() = local && active && pending == null && !terminal && current != null
     val untouched get() = index == 0 && draft == Draft() && photos.isEmpty() && capture == null
     val archivedAt get() = finished ?: stopped?.at
     val previousIds get() = task.steps.take(index).map { it.id }.toSet()
     val currentPhotos get() = photos.values.filter { it.stepId == current?.id }
-    val waitingTerminal get() = !local && current == null && finished == null
-    val recovery get() = pending ?: if (waitingTerminal) records[task.steps.last().id] else null
+    val waitingTerminal get() = active && !local && current == null
+    val recovery get() = if (!active) null else pending ?: if (waitingTerminal) records[task.steps.last().id] else null
     val mode get() = if (local) "本机" else "手机"
     val demo get() = if (task.demo == false) "现场" else "演示"
 
@@ -75,9 +77,36 @@ internal data class Job(
         return copy(paused = false, capture = null, stopped = StopRecord(status, reason, now(), damaged))
     }
 
-    fun recheck(newId: String = "glass-" + uuid()): Job {
-        require(local && stopped?.status == "review" && newId != id)
-        return Job(newId, task.copy(schedule = task.schedule?.copy(engineer = null)), local = true, recheckOf = id)
+    // Cancelled attempts and legacy reports missing the requested evidence do not resolve a source.
+    fun canRecheck(jobs: Collection<Job>): Boolean {
+        if (!local || (stopped?.status != "review" && (finished == null || photos.isEmpty()))) return false
+        return jobs.none { child ->
+            child.local && child.recheckOf == id && child.stopped?.status !in setOf("cancelled", "aborted") &&
+                !(child.finished != null && child.legacyRecheck && stopped?.damaged.orEmpty().any { key ->
+                    child.records[photos.getValue(key).stepId]?.photoIds.isNullOrEmpty()
+                })
+        }
+    }
+
+    fun recheck(
+        assignee: InspectionAssignee,
+        schedule: InspectionSchedule,
+        newId: String = "glass-" + uuid(),
+        missing: Set<String> = emptySet(),
+    ): Job {
+        require(local && (stopped?.status == "review" || finished != null) && newId != id)
+        // Previously diagnosed damage stays due even if that file later reappears.
+        val damaged = stopped?.damaged.orEmpty() + missing
+        require(damaged.isNotEmpty())
+        val required = task.requiredPhotoStepIds.orEmpty().toMutableSet()
+        for (photoId in damaged) {
+            val stepId = photos.getValue(photoId).stepId
+            require(photoId in records.getValue(stepId).photoIds)
+            required += stepId
+        }
+        val replacement = task.copy(assignee = assignee, schedule = schedule, recheckOf = id,
+            requiredPhotoStepIds = task.steps.map { it.id }.filter { it in required })
+        return Job(newId, replacement, local = true)
     }
 
     fun photoLabel(meta: PhotoUploadPayload): String {
@@ -108,6 +137,7 @@ internal data class Job(
     }
 
     fun acknowledge(ack: StepAckPayload): Job {
+        if (!active) return this
         val sent = pending ?: return this
         if (ack.expectedStepId != sent.expectedStepId || ack.revision != sent.revision ||
             ack.requestId != sent.requestId) return this
@@ -115,7 +145,7 @@ internal data class Job(
     }
 
     fun receiveTerminal(): Job {
-        if (local || finished != null || terminal) return this
+        if (local || !active || terminal) return this
         return when {
             waitingTerminal -> copy(terminal = true).finish()
             pending != null && index == task.steps.lastIndex -> copy(terminal = true)
@@ -138,6 +168,7 @@ internal data class Job(
     }
 
     fun photoAck(ack: PhotoAckPayload): Job {
+        if (!active) return this
         val key = ack.photoId
         if (key !in sending || (!ack.accepted && ack.retryable)) return this
         return copy(sending = sending - key, rejected = if (ack.accepted) rejected else rejected + key)
@@ -145,14 +176,16 @@ internal data class Job(
 
     fun checkShape() {
         require(id.isNotBlank() && task.steps.size >= 3 && index in 0..task.steps.size && legacyCount in 0..index)
-        require(serial >= 0 && (recheckOf == null || (local && recheckOf.isNotBlank() && recheckOf != id)))
+        require(serial >= 0 && (recheckOf == null || (recheckOf.isNotBlank() && recheckOf != id)))
+        require(legacyRecheck || task.recheckOf == recheckOf)
         stopped?.let { stop ->
-            require(local && current != null && finished == null && report == null && capture == null && !paused)
+            require(finished == null && report == null && capture == null && !paused)
             require(stop.reason.isNotBlank() && stop.reason.length <= 256 && OffsetDateTime.parse(stop.at).year > 0)
-            require(stop.status in setOf("cancelled", "aborted", "review"))
+            if (local) require(current != null && stop.status in setOf("cancelled", "aborted", "review"))
+            else require(stop.status == "returned")
             require(stop.status != "cancelled" || untouched)
             require((stop.status == "review") == stop.damaged.isNotEmpty())
-            require(stop.damaged.all { photos[it]?.stepId in previousIds })
+            require(stop.damaged.all { id -> id in records[photos.getValue(id).stepId]?.photoIds.orEmpty() })
         }
         require(task.steps.map { it.id }.distinct().size == task.steps.size)
         require(!local || (legacyCount == 0 && !terminal && pending == null && sending.isEmpty() && rejected.isEmpty()))
@@ -167,6 +200,9 @@ internal data class Job(
         records.forEach { (key, value) ->
             require(value.expectedStepId == key && task.steps[value.revision - 1].id == key)
             require(value.photoIds.toSet().size == value.photoIds.size && value.photoIds.all { photos[it]?.stepId == key })
+            if (key in task.requiredPhotoStepIds.orEmpty()) {
+                require(value.photoIds.size >= task.minPhotosFor(task.steps[value.revision - 1]))
+            }
             require(value.readings.keys.all { name -> task.steps[value.revision - 1].fields.any { it.id == name } })
         }
         if (report != null) require(report.status == "completed" && report == preview(checkNotNull(finished)))
@@ -197,6 +233,7 @@ internal class GlassTaskStore(context: Context) {
     }
 
     private fun path(id: String) = File(root, PhotoIntegrity.sha256(id.toByteArray()) + ".json")
+    private fun returnMarker(id: String) = File(root, PhotoIntegrity.sha256(id.toByteArray()) + ".returned")
     fun photo(meta: PhotoUploadPayload): File {
         require(safeName.matches(meta.fileName))
         return File(app.filesDir, "photos/${meta.fileName}")
@@ -250,15 +287,44 @@ internal class GlassTaskStore(context: Context) {
         runCatching { EvidenceArchive.verify(photo(meta), meta) }.isFailure
     }.keys
 
+    fun missingSubmitted(job: Job): Set<String> = damaged(job).filterTo(mutableSetOf()) { id ->
+        val meta = job.photos.getValue(id)
+        id in job.records[meta.stepId]?.photoIds.orEmpty()
+    }
+
+    fun wasReturned(taskId: String): Boolean = synchronized(lock) {
+        returnMarker(taskId).exists() || path(taskId).let { it.isFile && read(it).stopped?.status == "returned" }
+    }
+
+    /** A return can beat delivery. The marker reserves the unknown ID without creating a fake job. */
+    fun returnRemote(taskId: String, reason: String): Job? = synchronized(lock) {
+        require(taskId.isNotBlank() && reason.isNotBlank() && reason.length <= 256)
+        val file = path(taskId)
+        if (!file.exists() && old.contains("envelope")) load()
+        if (!file.exists()) {
+            if (!root.isDirectory && !root.mkdirs()) throw IOException("无法保存退单记录")
+            returnMarker(taskId).createNewFile()
+            return@synchronized null
+        }
+        val original = read(file)
+        if (original.local || original.finished != null) return@synchronized null
+        if (original.stopped != null) return@synchronized original
+        // Keep the last submitted-but-unacknowledged payload for audit only.
+        original.copy(capture = null, paused = false, serial = original.serial + 1,
+            stopped = StopRecord("returned", reason, now(), emptySet())).also(::write)
+    }
+
     fun save(before: Job?, proposed: Job): Job = synchronized(lock) {
         val file = path(proposed.id)
         if (before == null) {
             val jobs = load()
             require(jobs.none { it.active || it.id == proposed.id || it.photos.keys.any(proposed.photos::containsKey) })
-            require(proposed.stopped == null)
-            proposed.recheckOf?.let { source ->
+            require(proposed.stopped == null && !returnMarker(proposed.id).exists())
+            if (proposed.local) proposed.recheckOf?.let { source ->
                 val prior = jobs.single { it.id == source }
-                require(proposed == prior.recheck(proposed.id) && jobs.none { it.recheckOf == source })
+                require(prior.canRecheck(jobs))
+                require(proposed == prior.recheck(proposed.task.assignee, requireNotNull(proposed.task.schedule),
+                    proposed.id, missingSubmitted(prior)))
             }
             require(!file.exists() && TaskGuard.validateDispatch(proposed.task).isEmpty())
         } else {
@@ -270,9 +336,7 @@ internal class GlassTaskStore(context: Context) {
             proposed.stopped?.let { stop ->
                 require(before.canStop && proposed == before.copy(paused = false, capture = null, stopped = stop))
                 require((stop.status == "cancelled") == before.untouched)
-                if (stop.status == "review") require(stop.damaged == damaged(before).filterTo(mutableSetOf()) {
-                    before.photos.getValue(it).stepId in before.previousIds
-                })
+                if (stop.status == "review") require(stop.damaged == missingSubmitted(before))
             }
             require(before.records.all { (key, record) -> proposed.records[key] == record })
             require(before.photos.values.filter { it.stepId in before.previousIds }.all { proposed.photos[it.photoId] == it })

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { Blob as NodeBlob } from 'node:buffer';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,7 +18,7 @@ function assigned() {
   const seed = createInitialState();
   return applyCommand(seed, { type: 'dispatch', commandId: 'test-dispatch', assetId: seed.assets[0].id, assigneeId: seed.assignees[0].id });
 }
-const photo: EvidencePhoto = { id: 'p1', taskId: 'task-test-dispatch', stepId: 'check-cabinet', source: 'fixture', isDemo: true, blob: new Blob(['photo'], { type: 'image/png' }), width: 960, height: 720, name: '机柜外观（演示素材）.png', addedAt: '2026-10-28T08:00:00.000Z' };
+const photo: EvidencePhoto = { id: 'p1', taskId: 'task-test-dispatch', stepId: 'check-cabinet', source: 'fixture', isDemo: true, blob: new Blob([new Uint8Array(readFileSync('protocol/photo-0001.png'))], { type: 'image/png' }), width: 24, height: 16, name: '机柜外观（演示素材）.png', addedAt: '2026-10-28T08:00:00.000Z' };
 
 beforeEach(() => {
   Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:local-preview') });

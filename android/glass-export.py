@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify a single report or retrieve its user-selected copy from a Glass 3."""
 import argparse
+from datetime import date
 import hashlib
 import json
 import math
@@ -99,11 +100,45 @@ def check_step(row, allowed):
             check(raw == field['expected'], '读数与标准不一致')
 
 
+def check_assignment(report):
+    """Check identity and schedule before extraction or optional cleanup."""
+    worker, template = report.get('assignee'), report['template']
+    check(isinstance(worker, dict) and isinstance(worker.get('id'), str) and
+          re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,127}', worker['id']) and
+          isinstance(worker.get('name'), str) and worker['name'].strip(), '执行人编号或姓名缺失')
+    slots = template.get('timeSlots', [])
+    check(isinstance(slots, list), '模板时段格式错误')
+    schedule = report.get('schedule')
+    # Generic v1 cabinets may legitimately have no roster.
+    if schedule is None and not slots and not template.get('source') and template.get('category') not in ('电气', '暖通'):
+        return
+    check(isinstance(schedule, dict), '缺少巡检排班，需人工核对原记录')
+    day, slot = schedule.get('date'), schedule.get('timeSlot')
+    check(isinstance(day, str) and re.fullmatch('[0-9]{4}-[0-9]{2}-[0-9]{2}', day), '巡检日期格式错误')
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        raise ValueError('巡检日期无效') from None
+    check(isinstance(slot, str) and re.fullmatch('(?:[01][0-9]|2[0-3]):[0-5][0-9]', slot) and
+          (not slots or slot in slots), '巡检时段无效或不属于此模板')
+    check(schedule.get('shift') in ('白班', '夜班'), '巡检班次无效')
+    engineer = schedule.get('engineer', '')
+    check(isinstance(engineer, str) and (not engineer.strip() or
+          (template.get('source') or {}).get('page') == 1), '值班工程师信息无效')
+
+
 def check_report(report):
+    check_assignment(report)
     rows = report['steps']
     check(report['status'] == 'completed' and len(rows) ==
           report['totalStepCount'] == report['completedStepCount'] >= 3, '报告尚未完成')
-    check(report.get('recheckOf') != report['taskId'], '复检编号与原任务相同')
+    if 'recheckOf' in report or 'requiredPhotoStepIds' in report:
+        source, targets = report.get('recheckOf'), report.get('requiredPhotoStepIds')
+        check(isinstance(source, str) and source.strip() and source != report['taskId'], '原单编号无效')
+        check(isinstance(targets, list) and targets and all(isinstance(t, str) and t.strip() for t in targets)
+              and len(set(targets)) == len(targets), '缺少有效的复检补拍清单，请人工核对旧记录')
+        captured = {r['step']['id'] for r in rows if r['photos']}
+        check(set(targets) <= captured, '原单缺图项未补拍')
     check(rows[0]['step']['type'] == 'asset_check' and rows[-1]['step']['type'] == 'review_submit' and
           all(r['step']['type'] == 'photo_check' for r in rows[1:-1]), '报告步骤类型或顺序错误')
     first, last = rows[0]['completion'], rows[-1]['completion']

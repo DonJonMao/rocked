@@ -23,6 +23,8 @@ class InspectionServerClientTest {
     private lateinit var endpoint: String
     private val requests = Collections.synchronizedList(mutableListOf<String>())
     private val bytes = byteArrayOf(1, 2, 3, 4)
+    @Volatile private var receipt = """{"id":"task-1","status":"returned"}"""
+    @Volatile private var returnBody = ""
     private var failurePath = ""
     private var failureStatus = 500
     private var receivedPhoto: ByteArray? = null
@@ -73,7 +75,9 @@ class InspectionServerClientTest {
         val validAuth = headers["authorization"] == "Bearer device-token"
         val validKey = path != "/api/inspection/reports" || headers["idempotency-key"] == "task-1"
         val status = if (!validAuth || !validKey) 401 else if (path == failurePath) failureStatus else 200
-        val body = if (path.endsWith("/tasks/next")) "{\"type\":\"task.dispatch\"}" else "{}"
+        if (path.endsWith("/return")) returnBody = String(bodyBytes, Charsets.UTF_8)
+        val body = if (path.endsWith("/status") || path.endsWith("/return")) receipt
+            else if (path.endsWith("/tasks/next")) "{\"type\":\"task.dispatch\"}" else "{}"
         val bytes = body.toByteArray()
         socket.getOutputStream().apply {
             write("HTTP/1.1 $status\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
@@ -146,6 +150,24 @@ class InspectionServerClientTest {
         failureStatus = 302
         assertTrue(upload() is ReportUploadResult.PermanentFailure)
         assertEquals(2, requests.size)
+    }
+
+    @Test fun returnRequiresConfirmedReceiptForThisTask() = runBlocking {
+        suspend fun call(reason: String? = null) =
+            InspectionServerClient.taskStatus(endpoint, "device-token", "task-1", reason, enforceHttps = false)
+        assertEquals("returned", call("设备错误").getOrThrow())
+        assertEquals("""{"reason":"设备错误"}""", returnBody)
+        assertEquals("returned", call().getOrThrow())
+        assertEquals(listOf("POST /api/inspection/tasks/task-1/return", "GET /api/inspection/tasks/task-1/status"), requests.toList())
+        receipt = """{"id":"another","status":"returned"}"""
+        assertTrue(call("重试").isFailure)
+        receipt = """{"id":"task-1","status":"received"}"""
+        assertTrue(call("重试").isFailure)
+        assertEquals("received", call().getOrThrow())
+        failurePath = "/api/inspection/tasks/task-1/return"
+        failureStatus = 409
+        assertTrue(call("重试").isFailure)
+        assertTrue(InspectionServerClient.taskStatus(endpoint, "device-token", "task-1", "不可明文").isFailure)
     }
 
     @Test fun taskFetchAndAckUseSameAuthenticatedApi() = runBlocking {

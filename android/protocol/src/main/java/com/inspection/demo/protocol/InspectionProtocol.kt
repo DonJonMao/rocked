@@ -132,7 +132,13 @@ data class TaskDispatchPayload(
     val schedule: InspectionSchedule? = null,
     /** Missing in v1 snapshots. Only a verified site catalog may explicitly opt out of demo mode. */
     val demo: Boolean? = null,
-)
+    val recheckOf: String? = null,
+    val requiredPhotoStepIds: List<String>? = null,
+) {
+    fun minPhotosFor(step: InspectionStep): Int =
+        if (step.id in requiredPhotoStepIds.orEmpty()) maxOf(1, step.requirements.minPhotos)
+        else step.requirements.minPhotos
+}
 
 data class InspectionSchedule(
     val date: String,
@@ -206,6 +212,8 @@ object ProtocolCommandIds {
 
     fun taskAck(taskId: String, accepted: Boolean): String =
         "ack-$taskId-${if (accepted) "accepted" else "rejected"}"
+
+    fun taskReturn(taskId: String): String = "cmd-return-$taskId"
 
     fun taskStart(taskId: String): String = "start-$taskId"
 
@@ -438,6 +446,11 @@ object TaskGuard {
             errors += "任务没有检查步骤"
         }
         val stepIds = task.steps.map { it.id }
+        if (task.recheckOf != null || task.requiredPhotoStepIds != null) {
+            val targets = task.requiredPhotoStepIds.orEmpty()
+            if (!identifier.matches(task.recheckOf.orEmpty()) || targets.isEmpty() ||
+                !validIds(targets) || !stepIds.containsAll(targets)) errors += "复检原任务或补拍步骤无效"
+        }
         if (!validIds(stepIds)) {
             errors += "检查步骤编号为空或重复"
         }
@@ -581,6 +594,9 @@ object TaskGuard {
             }
         }
         val step = task.steps.first { it.id == completion.expectedStepId }
+        if (step.id in task.requiredPhotoStepIds.orEmpty() && completion.photoIds.size < task.minPhotosFor(step)) {
+            return listOf("原单本项缺图，复检至少需要 ${task.minPhotosFor(step)} 张照片")
+        }
         if (step.type in setOf("asset_check", "review_submit") && !step.requirements.resultRequired &&
             (completion.result != null || !completion.faultTime.isNullOrEmpty())) {
             return listOf("本步未配置检查结果")

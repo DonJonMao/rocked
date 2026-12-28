@@ -1,3 +1,4 @@
+import { preparePhoto } from './photoIntegrity';
 import { applyCommand } from '../domain/commands';
 import type { AppState, Command } from '../domain/types';
 import { IndexedDbRepository, type StateRepository } from '../repositories/indexedDb';
@@ -17,7 +18,11 @@ export class InspectionService {
     const captured: Command = command.type === 'addPhoto'
       ? { ...command, photo: { ...command.photo } }
       : structuredClone(command);
-    return this.queue(() => this.repository.mutate((state) => applyCommand(state, captured)));
+    return this.queue(async () => {
+      if (captured.type === 'addPhoto') captured.photo = await preparePhoto(captured.photo);
+      const verify = captured.type === 'complete' || captured.type === 'reinspect' ? captured.taskId : undefined;
+      return this.repository.mutate((state) => applyCommand(state, captured), verify);
+    });
   }
 
   private queue(operation: () => Promise<AppState>): Promise<AppState> {

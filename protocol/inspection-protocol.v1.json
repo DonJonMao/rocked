@@ -6,7 +6,7 @@
   "type": "object",
   "required": ["type", "version", "messageId", "sentAt", "payload"],
   "properties": {
-    "type": { "type": "string", "enum": ["task.dispatch", "task.ack", "task.start", "task.pause", "task.resume", "step.draft", "step.complete", "step.ack", "photo.upload", "photo.ack", "task.complete", "device.heartbeat"] },
+    "type": { "type": "string", "enum": ["task.dispatch", "task.return", "task.ack", "task.start", "task.pause", "task.resume", "step.draft", "step.complete", "step.ack", "photo.upload", "photo.ack", "task.complete", "device.heartbeat"] },
     "version": { "const": 1 },
     "messageId": { "type": "string", "minLength": 1 },
     "commandId": { "type": "string", "minLength": 1, "description": "task.dispatch 使用 cmd-dispatch-{taskId}；其他消息按各自 commandId 生成器生成" },
@@ -17,13 +17,33 @@
   },
   "allOf": [
     {
+      "if": { "properties": { "type": { "const": "task.return" } } },
+      "then": {
+        "required": ["commandId", "taskId"],
+        "properties": {
+          "commandId": { "pattern": "^cmd-return-" },
+          "payload": {
+            "required": ["accepted", "reason"],
+            "properties": {
+              "accepted": { "const": true },
+              "reason": { "type": "string", "pattern": "\\S" },
+              "retryable": { "const": false }
+            }
+          }
+        }
+      }
+    },
+    {
       "if": { "properties": { "type": { "const": "task.dispatch" } } },
       "then": {
         "required": ["commandId", "taskId"],
         "properties": {
           "payload": {
             "required": ["template", "asset", "assignee", "steps"],
+            "dependentRequired": { "recheckOf": ["requiredPhotoStepIds"], "requiredPhotoStepIds": ["recheckOf"] },
             "properties": {
+              "recheckOf": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
+              "requiredPhotoStepIds": { "type": "array", "uniqueItems": true, "minItems": 1, "items": { "type": "string", "minLength": 1 } },
               "demo": { "type": "boolean", "description": "未指定时按演示处理，现场任务须与私有台账匹配" },
               "template": { "type": "object", "required": ["id", "name", "version"], "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "version": { "type": "integer", "minimum": 1 } } },
               "asset": { "type": "object", "required": ["id", "code", "name", "location"], "properties": { "id": { "type": "string" }, "code": { "type": "string" }, "name": { "type": "string" }, "location": { "type": "string" } } },

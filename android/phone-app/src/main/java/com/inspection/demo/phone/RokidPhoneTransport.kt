@@ -12,6 +12,7 @@ import com.inspection.demo.protocol.PhotoIntegrity
 import com.inspection.demo.protocol.PhotoUploadPayload
 import com.inspection.demo.protocol.StepAckPayload
 import com.inspection.demo.protocol.StepCompletePayload
+import com.inspection.demo.protocol.TaskAckPayload
 import com.inspection.demo.protocol.TaskCompletePayload
 import com.inspection.demo.protocol.TaskDispatchPayload
 import com.rokid.security.phone.sdk.api.PSecuritySDK
@@ -269,6 +270,15 @@ class RokidPhoneTransport(context: Context, store: PhoneTaskStore) {
             payload = ProtocolCodec.json(StepAckPayload(payload.expectedStepId, payload.revision, accepted, reason, payload.requestId)),
         )
         sendControlText(ProtocolCodec.encode(envelope), rokidClientId, "step.ack", onSent)
+    }
+
+    fun sendTaskReturn(taskId: String) {
+        val envelope = ProtocolEnvelope(
+            type = "task.return", commandId = ProtocolCommandIds.taskReturn(taskId), taskId = taskId,
+            sentAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()),
+            payload = ProtocolCodec.json(TaskAckPayload(accepted = true, reason = "手机已退单，原记录保留")),
+        )
+        sendControlText(ProtocolCodec.encode(envelope), rokidClientId, "task.return")
     }
 
     fun sendTaskComplete(taskId: String) {

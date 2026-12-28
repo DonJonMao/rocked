@@ -1,6 +1,6 @@
 # Glass 3 0.2.1 · Mac 首轮验收（未执行）
 
-本包名含 `build4`，仅供授权演练。包名 `com.inspection.demo.glass`，版本代码 4，Android 10 / API 29 起。离线单机无需手机和账号。日期＿＿　测试人＿＿　型号、系统类型、OTA、API、ABI＿＿　APK 摘要＿＿
+本包名含 `build5`，仅供授权演练。包名 `com.inspection.demo.glass`，版本代码 5，Android 10 / API 29 起。离线单机无需手机和账号。日期＿＿　测试人＿＿　型号、系统类型、OTA、API、ABI＿＿　APK 摘要＿＿
 
 **先核对系统和安装包。** 通过已授权的文件通道取得私有 ZIP，用 `shasum -a 256 文件名.zip` 比对独立交付的摘要。解压到新目录，进入含本说明的目录。准备 Python 3.8+、JDK 17 和 Android SDK Platform Tools、Build Tools 34。消费版需先确认厂商支持原生应用和镜腿操作。企业 SDK 2.2.2-E 建议 OTA 1.25.e005-20261016-150203 起。字母 e 仅为线索。先导出并核验已有报告，保存草稿。签名不符或版本更高时停止，禁止卸载、清数据、降级或刷机。
 

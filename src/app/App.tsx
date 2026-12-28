@@ -4,9 +4,11 @@ import { useInspection } from './InspectionContext';
 import type { AppState, Command, Draft, EvidencePhoto, StepDefinition, Task, Template, InspectionSchedule } from '../domain/types';
 import { defaultAssetId, defaultAssigneeId } from '../data/seed';
 import { isActive } from '../domain/commands';
-import { linkedPhotos, photoIssue, usablePhoto } from '../domain/evidence';
-import { stats } from '../services/report';
+import { linkedPhotos, minimumPhotos, photoIssue, usablePhoto } from '../domain/evidence';
+import { reportConclusion, stats } from '../services/report';
 import { toAndroidTaskDispatchJson } from '../services/androidTask';
+import { inspectionService } from '../services/inspectionService';
+import { RecheckDialog, localDate } from '../features/RecheckDialog';
 import { Modal } from '../features/Modal';
 import { Photo } from '../features/Photo';
 import { CaptureDialog } from '../features/CaptureDialog';
@@ -47,8 +49,8 @@ export default function App() {
     catch (cause) { setError(cause instanceof Error ? cause.message : '保存失败，请重试。'); }
     finally { actionLock.current = false; setBusy(false); }
   }
-  function confirmReinspection(original: Task) {
-    const command: Command = { type: 'reinspect', commandId: commandId(), confirmed: true, taskId: original.id,
+  function confirmReinspection(original: Task, assigneeId: string, schedule?: InspectionSchedule) {
+    const command: Command = { type: 'reinspect', assigneeId, schedule, commandId: commandId(), confirmed: true, taskId: original.id,
       expectedStepId: original.currentStepId, expectedRevision: original.revision };
     setRecheck(null);
     void run(async () => {
@@ -58,7 +60,12 @@ export default function App() {
   }
   function navigate(next: View) { setView(next); setCapture(null); setError(''); setMessage(''); }
   const apply = (command: Command) => execute(command);
-  function exportAndroidTask(taskToExport: Task) {
+  async function exportAndroidTask(selected: Task) {
+    // Another tab may have completed or replaced this task since the form was rendered.
+    const taskToExport = (await inspectionService.init()).tasks.find(isActive);
+    if (!taskToExport || taskToExport.id !== selected.id || taskToExport.revision !== selected.revision) {
+      throw new Error('任务已变化，请刷新后核对当前任务再导出');
+    }
     const blob = new Blob([toAndroidTaskDispatchJson(taskToExport)], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
@@ -83,7 +90,7 @@ export default function App() {
       {error && <div className="notice error" role="alert"><TriangleAlert size={18} /><span>{error}</span><button disabled={busy} onClick={() => retry.current && void run(retry.current)}>重试</button><button aria-label="关闭错误提示" onClick={() => setError('')}><X size={16} /></button></div>}
       {message && <div className="notice success" role="status"><CircleCheck size={17} /><span>{message}</span><button aria-label="关闭通知" onClick={() => setMessage('')}><X size={16} /></button></div>}
       {view === 'workspace' && <div className="workspace">
-        <TaskManager state={state} task={task} selectedTemplate={selectedTemplate} onTemplate={setTemplateId} busy={busy || pending > 0} onEdit={() => { setTemplateId(unfinished?.templateSnapshot.id ?? selectedTemplate.id); navigate('templates'); }} onInspect={stepId => task && setInspect({ task, stepId })} onSelect={id => { setSelectedId(id); setError(''); }} onExport={item => void run(async () => exportAndroidTask(item))} onDispatch={(assetId, assigneeId, templateId, schedule) => void run(async () => { const next = await apply({ type: 'dispatch', commandId: commandId(), assetId, assigneeId, templateId, schedule }); setSelectedId(next.tasks.find(isActive)?.id ?? null); }, '任务已下发至眼镜界面模拟。')} />
+        <TaskManager state={state} task={task} selectedTemplate={selectedTemplate} onTemplate={setTemplateId} busy={busy || pending > 0} onEdit={() => { setTemplateId(unfinished?.templateSnapshot.id ?? selectedTemplate.id); navigate('templates'); }} onInspect={stepId => task && setInspect({ task, stepId })} onSelect={id => { setSelectedId(id); setError(''); }} onExport={item => void run(() => exportAndroidTask(item))} onDispatch={(assetId, assigneeId, templateId, schedule) => void run(async () => { const next = await apply({ type: 'dispatch', commandId: commandId(), assetId, assigneeId, templateId, schedule }); setSelectedId(next.tasks.find(isActive)?.id ?? null); }, '任务已下发至眼镜界面模拟。')} />
         <GlassesPanel key={task?.id ?? 'empty'} task={task} state={state} busy={busy || pending > 0} execute={execute} onRun={run} onRecheck={(task, reason) => setRecheck({ task, reason })} onCapture={(task, step) => setCapture({ task, step })} onPhoto={setPhoto} onReport={openReport} />
         <ExecutionLog key={`log-${task?.id}`} state={state} task={task} template={selectedTemplate} onPhoto={setPhoto} onInspect={stepId => task && setInspect({ task, stepId })} onReport={openReport} />
       </div>}
@@ -91,18 +98,8 @@ export default function App() {
       {view === 'history' && <HistoryPage state={state} onView={id => { setSelectedId(id); navigate('workspace'); }} onReport={openReport} onNew={() => navigate('workspace')} />}
       <footer className="page-footer"><span><ShieldCheck size={14} />任务、照片与操作记录保存在当前浏览器</span><span>{pending > 0 ? '正在本地保存…' : '本地存储就绪'}<i />电脑模拟执行 · 无真实眼镜连接</span></footer>
     </main>}
-    {recheck && <Modal title="确认复检" onClose={() => setRecheck(null)}>
-      <div className="reset-explanation">
-        <h3>{recheck.task.assetSnapshot.name} · {recheck.task.assetSnapshot.code}</h3>
-        <p>{recheck.reason}</p>
-        <p>原单将只读保留，标为待复查。现有照片、草稿和已提交记录会留在原单。</p>
-        <p>复检单需从头核对设备、采集照片并填写检查结果。</p>
-      </div>
-      <div className="dialog-actions">
-        <button onClick={() => setRecheck(null)}>取消</button>
-        <button className="primary" disabled={busy || pending > 0} onClick={() => confirmReinspection(recheck.task)}>确认创建复检单</button>
-      </div>
-    </Modal>}
+    {recheck && <RecheckDialog {...recheck} state={state} busy={busy || pending > 0}
+      onClose={() => setRecheck(null)} onConfirm={confirmReinspection} />}
     {resetOpen && <Modal title="重新演示" onClose={() => !busy && setResetOpen(false)}><div className="reset-explanation"><span className="warning-icon"><RotateCcw size={27} /></span><h3>清空记录，开始新的演示</h3><p>将清除本应用的全部任务、照片和操作记录，恢复默认模板与资产。需要保留的结果请先导出报告。</p></div><div className="dialog-actions"><button disabled={busy} onClick={() => setResetOpen(false)}>取消</button><button className="danger" disabled={busy} onClick={() => void run(async () => { await execute({ type: 'reset', commandId: commandId() }); setResetOpen(false); setCapture(null); setPhoto(null); setInspect(null); setReportId(null); setSelectedId(null); setView('workspace'); }, '演示数据已重置。')}>确认重置</button></div></Modal>}
     {capture && <CaptureDialog task={capture.task} step={capture.step} onClose={() => setCapture(null)} onSave={async evidence => { await execute({ type: 'addPhoto', commandId: commandId(), taskId: capture.task.id, expectedStepId: capture.step.id, photo: evidence }); }} />}
     {photo && <Modal title={photo.name} onClose={() => setPhoto(null)} wide><Photo photo={photo} /><p className="muted">{photo.isDemo ? '演示素材' : photo.source === 'camera' ? '电脑摄像头' : '本地上传'} · {photo.width} × {photo.height} · {timeLabel(photo.addedAt)}</p></Modal>}
@@ -115,7 +112,7 @@ function TaskManager({ state, task, selectedTemplate, onTemplate, busy, onEdit, 
   const [assetId, setAssetId] = useState(defaultAssetId);
   const [assigneeId, setAssigneeId] = useState(defaultAssigneeId);
   const active = state.tasks.find(isActive);
-  const [scheduleDate, setScheduleDate] = useState(() => { const now = new Date(); return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`; });
+  const [scheduleDate, setScheduleDate] = useState(localDate);
   const [slot, setSlot] = useState('');
   const [shift, setShift] = useState<'白班' | '夜班'>('白班');
   const [engineer, setEngineer] = useState('');
@@ -136,7 +133,9 @@ function TaskManager({ state, task, selectedTemplate, onTemplate, busy, onEdit, 
       <label className="field">执行人<select aria-label="执行人" value={shownAssigneeId} disabled={!!active} onChange={event => setAssigneeId(event.target.value)}>{state.assignees.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}</select></label>
       {dispatchTemplate.source && <div className="schedule-fields"><SourceNote template={dispatchTemplate}/><div className="schedule-grid"><label className="field">巡检日期<input type="date" value={schedule.date} disabled={!!active} onChange={event => setScheduleDate(event.target.value)}/></label><label className="field">巡检时段<select aria-label="巡检时段" value={schedule.time} disabled={!!active} onChange={event => setSlot(event.target.value)}>{dispatchTemplate.timeSlots?.map(time => <option key={time}>{time}</option>)}</select></label><label className="field">班次<select aria-label="班次" value={schedule.shift} disabled={!!active} onChange={event => setShift(event.target.value as '白班' | '夜班')}><option>白班</option><option>夜班</option></select></label>{dispatchTemplate.source.page === 1 && <label className="field">值班工程师<input placeholder="选填" value={schedule.engineer ?? ''} disabled={!!active} onChange={event => setEngineer(event.target.value)}/></label>}</div><details className="schedule-help"><summary>日期与设备码说明</summary><p>日期为实际巡检日期，03:00 也按所选日期记录；设备码为演示编号。</p></details></div>}
       <button className="primary dispatch-button" disabled={!!active || busy} onClick={() => onDispatch(shownAssetId, assigneeId, dispatchTemplate.id, dispatchTemplate.source ? schedule : undefined)}><Send size={16} />{state.tasks.length > 0 && !active ? '下发新任务' : '下发任务'}</button>
-      {task && task.status !== 'needs_review' && <button className="button secondary dispatch-button" disabled={busy} onClick={() => onExport(task)}><Download size={16} />导出 Android task.dispatch</button>}
+      {active && (task?.id === active.id
+        ? <button className="button secondary dispatch-button" disabled={busy} onClick={() => onExport(active)}><Download size={16} />导出 Android task.dispatch</button>
+        : <button className="button secondary dispatch-button" disabled={busy} onClick={() => onSelect(active.id)}>返回当前任务</button>)}
       <p className="small muted dispatch-hint">{active ? '已有未完成任务，完成后可下发新任务。' : '下发后由执行人在眼镜模拟区开始巡检'}</p>
     </div>
     <div className="step-section"><div className="subheading"><h3>执行步骤</h3><span>{template.steps.length} 步 · V{template.version}{task ? ' 快照' : ''}</span></div><ol className="step-list">{template.steps.map((step, index) => {
@@ -146,7 +145,7 @@ function TaskManager({ state, task, selectedTemplate, onTemplate, busy, onEdit, 
         <span className="step-number">{String(index + 1).padStart(2, '0')}</span>
         <span className="step-copy"><strong>{step.title}</strong><small>{current ? '未提交 · 已留存' : '未执行'}</small></span>
       </li>;
-      return <li key={step.id} className={completed ? 'done' : current ? 'current' : ''}><button disabled={!completed} onClick={() => onInspect(step.id)} aria-label={`${step.title} ${completed ? '已完成，查看记录' : current ? '当前步骤' : '待执行'}`}><span className="step-number">{completed ? <Check size={14} /> : String(index + 1).padStart(2, '0')}</span><span className="step-copy"><strong>{step.title}</strong><small>{completed ? '已完成 · 查看记录' : current ? '当前步骤' : step.type === 'photo_check' ? `${step.requirements.minPhotos} 张照片${step.requirements.resultRequired ? ' · 填写结果' : ''}` : step.type === 'asset_check' ? '核对设备信息' : '核对并归档'}</small></span>{current && <span className="current-dot" />}</button></li>;
+      return <li key={step.id} className={completed ? 'done' : current ? 'current' : ''}><button disabled={!completed} onClick={() => onInspect(step.id)} aria-label={`${step.title} ${completed ? '已完成，查看记录' : current ? '当前步骤' : '待执行'}`}><span className="step-number">{completed ? <Check size={14} /> : String(index + 1).padStart(2, '0')}</span><span className="step-copy"><strong>{step.title}</strong><small>{completed ? '已完成 · 查看记录' : current ? '当前步骤' : step.type === 'photo_check' ? `${minimumPhotos(task, step)} 张照片${step.requirements.resultRequired ? ' · 填写结果' : ''}` : step.type === 'asset_check' ? '核对设备信息' : '核对并归档'}</small></span>{current && <span className="current-dot" />}</button></li>;
     })}</ol></div>
     {state.tasks.length > 1 && <label className="field switch-task">切换查看任务<select value={task?.id ?? ''} onChange={event => onSelect(event.target.value)}>{state.tasks.map(item => <option key={item.id} value={item.id}>{item.assetSnapshot.name} · {statusLabels[item.status]} · {timeLabel(item.createdAt)}</option>)}</select></label>}
   </section>;
@@ -204,6 +203,7 @@ function GlassesPanel({ task, state, busy, execute, onRun, onRecheck, onCapture,
   const linked = task ? linkedPhotos(task, state.photos) : [];
   const photos = linked.filter(photo => photo.stepId === step?.id);
   const issue = task && step ? photoIssue(task, state.photos, { stepId: step.id }) : undefined;
+  const minimum = step ? minimumPhotos(task, step) : 0;
   const priorIssue = task?.status === 'running' ? photoIssue(task, state.photos, 'submitted') : undefined;
   const unknown = Object.keys(draft.readings ?? {}).filter(id => !step?.fields?.some(field => field.id === id));
   const checkReadings = task && step ? <>
@@ -233,7 +233,7 @@ function GlassesPanel({ task, state, busy, execute, onRun, onRecheck, onCapture,
             {draft.note && <p>{draft.note}</p>}
             <ReadingSummary step={step} draft={draft} />
           </div>}
-        </div> : task.status === 'assigned' ? <div className="screen-start"><span className="screen-status-icon"><ClipboardCheck size={38} /></span><span className="screen-eyebrow">{task.reinspectionOf ? '收到复检任务' : '收到任务'}</span><h3>{task.templateSnapshot.name}</h3><p>{task.templateSnapshot.steps.length} 个步骤 · {task.assigneeSnapshot.name}</p><div className="task-receipt">{task.reinspectionOf && <p>原单号 {task.reinspectionOf}</p>}{task.schedule && <p>{task.schedule.date} · {task.schedule.time} · {task.schedule.shift}</p>}<span>任务已下发（演示）</span><small>{timeLabel(task.createdAt)}</small><p>请按步骤核对设备、采集照片并确认检查结果。</p></div><button className="primary" disabled={busy} onClick={() => void onRun(() => execute({ type: 'start', taskId: task.id, commandId: commandId() }))}><Play size={17} />开始巡检</button></div> : task.status === 'completed' ? <div className="screen-complete"><span className="screen-status-icon complete"><CheckCheck size={39} /></span><h3>本次巡检已完成</h3><p>全部 {progress?.total} 个步骤已确认并本地保存</p><span className={`conclusion ${progress?.abnormal ? 'abnormal' : 'normal'}`}>{progress?.abnormal ? `发现异常 · ${progress.abnormal} 项` : '检查结论：未发现异常'}</span><div className="completion-info"><span>{progress?.photos} 张现场照片</span><span>{timeLabel(task.completedAt)}</span></div><button className="primary" onClick={() => onReport(task.id)}><FileText size={17} />查看巡检报告</button></div> : step && <div className="screen-execution" data-testid="current-step">
+        </div> : task.status === 'assigned' ? <div className="screen-start"><span className="screen-status-icon"><ClipboardCheck size={38} /></span><span className="screen-eyebrow">{task.reinspectionOf ? '收到复检任务' : '收到任务'}</span><h3>{task.templateSnapshot.name}</h3><p>{task.templateSnapshot.steps.length} 个步骤 · {task.assigneeSnapshot.name}</p><div className="task-receipt">{task.reinspectionOf && <p>原单号 {task.reinspectionOf}</p>}{task.schedule && <p>{task.schedule.date} · {task.schedule.time} · {task.schedule.shift}</p>}<span>任务已下发（演示）</span><small>{timeLabel(task.createdAt)}</small><p>请按步骤核对设备、采集照片并确认检查结果。</p></div><button className="primary" disabled={busy} onClick={() => void onRun(() => execute({ type: 'start', taskId: task.id, commandId: commandId() }))}><Play size={17} />开始巡检</button></div> : task.status === 'completed' ? <div className="screen-complete"><span className="screen-status-icon complete"><CheckCheck size={39} /></span><h3>本次巡检已完成</h3><p>全部 {progress?.total} 个步骤已确认并本地保存</p><span className={`conclusion ${progress?.abnormal ? 'abnormal' : 'normal'}`}>{progress?.abnormal ? `发现异常 · ${progress.abnormal} 项` : reportConclusion(task)}</span><div className="completion-info"><span>{progress?.photos} 张现场照片</span><span>{timeLabel(task.completedAt)}</span></div><button className="primary" onClick={() => onReport(task.id)}><FileText size={17} />查看巡检报告</button></div> : step && <div className="screen-execution" data-testid="current-step">
           <div className="execution-heading"><div className="screen-step-heading"><span className="screen-eyebrow">步骤 {task.templateSnapshot.steps.findIndex(item => item.id === step.id) + 1} / {task.templateSnapshot.steps.length}</span><span className="screen-step-type">{step.type === 'photo_check' ? '采集与检查' : step.type === 'asset_check' ? '设备确认' : '核对与提交'}</span></div><h3 className="current-step-title">{step.title}</h3><p className="instruction">{step.instruction}</p></div>
           <div className="execution-scroll" ref={executionRef}>{task.status === 'paused' ? <div className="paused-panel"><Pause size={33} /><h4>巡检已暂停</h4><p>当前步骤、草稿和 {photos.filter(usablePhoto).length} 张照片已保留。<br />继续后从这里恢复。</p>{draft.result && <span>已保存结果：{resultLabel(draft.result)}</span>}{draft.note && <p className="saved-note">{draft.note}</p>}<div className="photo-grid">{photos.map(photo => <Photo key={photo.id} photo={photo} onOpen={() => onPhoto(photo)} />)}</div></div> : <>
             {priorIssue && <div className="validation-error">
@@ -261,9 +261,9 @@ function GlassesPanel({ task, state, busy, execute, onRun, onRecheck, onCapture,
               <p>本步未配置检查结果。旧版草稿选择了「{resultLabel(draft.result)}」{draft.faultTime && `（${draft.faultTime}）`}，清除结果和故障时间后仍会保留备注和照片。</p>
               <button className="screen-secondary" onClick={() => saveDraft({ ...draft, result: undefined })}>清除旧版检查结果</button>
             </div>}
-            {(allowsStepResult(step) || step.requirements.minPhotos > 0) && <>
+            {(allowsStepResult(step) || minimum > 0) && <>
               {task.templateSnapshot.source && checkReadings}
-              <div className="photo-heading"><span><Camera size={15} />现场照片 <strong>{photos.filter(usablePhoto).length}</strong></span><span>{step.requirements.minPhotos ? `至少 ${step.requirements.minPhotos} 张` : '按需留证'}</span></div>
+              <div className="photo-heading"><span><Camera size={15} />现场照片 <strong>{photos.filter(usablePhoto).length}</strong></span><span>{task.requiredPhotoStepIds?.includes(step.id) && '复检补拍 · '}{minimum ? `至少 ${minimum} 张` : '按需留证'}</span></div>
               <div className="photo-grid current-photos">{photos.map(photo => <div key={photo.id} className="evidence-tile"><Photo photo={photo} onOpen={() => onPhoto(photo)} /><button className="remove-photo" aria-label={`删除照片 ${photo.name}`} disabled={busy} onClick={() => void onRun(() => execute({ type: 'deletePhoto', taskId: task.id, expectedStepId: step.id, photoId: photo.id, commandId: commandId() }))}><Trash2 size={13} /></button></div>)}</div>
               <button className="capture-button" aria-label="采集照片" disabled={busy} onClick={() => onCapture(task, step)}><Plus size={20} />采集照片<span>演示素材 / 上传 / 摄像头</span></button>
               {!task.templateSnapshot.source && checkReadings}
@@ -299,7 +299,7 @@ function StepDetail({ state, task, stepId, onClose, onPhoto }: { state: AppState
   return <Modal title={step.title} onClose={onClose} wide><div className="detail-status"><span className="badge completed">已完成 · 只读</span><span>{timeLabel(record.confirmedAt)}</span></div><p>{step.instruction}</p><dl className="detail-data"><dt>设备</dt><dd>{task.assetSnapshot.name} · {task.assetSnapshot.code}</dd><dt>检查结果</dt><dd>{resultLabel(record.draft.result)}</dd>{record.draft.note && <><dt>检查说明</dt><dd>{record.draft.note}</dd></>}</dl><ReadingSummary step={step} draft={record.draft}/>{record.draft.faultTime && <p>故障发现时间：{record.draft.faultTime}</p>}{issue && <p role="alert">{issue.message}</p>}<div className="detail-photos">{linkedPhotos(task, state.photos).filter(photo => photo.stepId === stepId).map(photo => <Photo key={photo.id} photo={photo} onOpen={() => onPhoto(photo)} />)}</div></Modal>;
 }
 function HistoryPage({ state, onView, onReport, onNew }: { state: AppState; onView: (id: string) => void; onReport: (id: string) => void; onNew: () => void }) {
-  return <section className="card history-card"><div className="section-title"><h2>任务档案</h2><span className="muted">{state.tasks.length} 个本地任务</span><button className="primary" onClick={onNew}><Plus size={15} />返回工作台</button></div>{state.tasks.length === 0 ? <div className="history-empty"><FileText size={40} strokeWidth={1.3} /><h3>暂无巡检记录</h3><p>完成一次巡检，照片与结果将按任务归档。</p><button className="primary" onClick={onNew}>创建首个任务</button></div> : <div className="table-scroll"><table><thead><tr><th>任务 / 目标设备</th><th>执行人</th><th>任务状态</th><th>检查结论</th><th>照片</th><th>开始 / 完成时间</th><th>操作</th></tr></thead><tbody>{[...state.tasks].reverse().map(task => { const progress = stats(task, state.photos); return <tr key={task.id}><td><strong>{task.templateSnapshot.name}</strong><span>{task.assetSnapshot.name} · V{task.templateSnapshot.version}</span><small>{task.schedule ? `${task.schedule.date} ${task.schedule.time} · ${task.schedule.shift}` : task.id}</small></td><td>{task.assigneeSnapshot.name}</td><td><span className={`badge ${task.status}`}>{statusLabels[task.status]}</span></td><td>{task.status === 'needs_review' ? '待复查' : progress.abnormal ? <span className="orange-text">发现异常 · {progress.abnormal} 项</span> : task.status === 'completed' ? '未发现异常' : '待完成'}</td><td>{progress.photos} 张</td><td><span>{timeLabel(task.startedAt)}</span><span>{task.completedAt ? timeLabel(task.completedAt) : '—'}</span></td><td><div className="table-actions"><button className="inline-link" onClick={() => onView(task.id)}>查看任务</button>{task.status === 'completed' && <button className="inline-link" onClick={() => onReport(task.id)}>查看报告</button>}</div></td></tr>; })}</tbody></table></div>}</section>;
+  return <section className="card history-card"><div className="section-title"><h2>任务档案</h2><span className="muted">{state.tasks.length} 个本地任务</span><button className="primary" onClick={onNew}><Plus size={15} />返回工作台</button></div>{state.tasks.length === 0 ? <div className="history-empty"><FileText size={40} strokeWidth={1.3} /><h3>暂无巡检记录</h3><p>完成一次巡检，照片与结果将按任务归档。</p><button className="primary" onClick={onNew}>创建首个任务</button></div> : <div className="table-scroll"><table><thead><tr><th>任务 / 目标设备</th><th>执行人</th><th>任务状态</th><th>检查结论</th><th>照片</th><th>开始 / 完成时间</th><th>操作</th></tr></thead><tbody>{[...state.tasks].reverse().map(task => { const progress = stats(task, state.photos); return <tr key={task.id}><td><strong>{task.templateSnapshot.name}</strong><span>{task.assetSnapshot.name} · V{task.templateSnapshot.version}</span><small>{task.schedule ? `${task.schedule.date} ${task.schedule.time} · ${task.schedule.shift}` : task.id}</small></td><td>{task.assigneeSnapshot.name}</td><td><span className={`badge ${task.status}`}>{statusLabels[task.status]}</span></td><td>{task.status === 'needs_review' ? '待复查' : progress.abnormal ? <span className="orange-text">发现异常 · {progress.abnormal} 项</span> : task.status === 'completed' ? reportConclusion(task) : '待完成'}</td><td>{progress.photos} 张</td><td><span>{timeLabel(task.startedAt)}</span><span>{task.completedAt ? timeLabel(task.completedAt) : '—'}</span></td><td><div className="table-actions"><button className="inline-link" onClick={() => onView(task.id)}>查看任务</button>{task.status === 'completed' && <button className="inline-link" onClick={() => onReport(task.id)}>查看报告</button>}</div></td></tr>; })}</tbody></table></div>}</section>;
 }
 
 function TemplateSelect({ templates, value, disabled, onChange, label = '巡检模板' }: { templates: Template[]; label?: string; value: string; disabled?: boolean; onChange: (id: string) => void }) {

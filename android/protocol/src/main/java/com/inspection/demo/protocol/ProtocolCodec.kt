@@ -44,6 +44,10 @@ object ProtocolCodec {
             require(!command.isNullOrBlank()) { "缺少 commandId" }
             val expected = when (type) {
                 "task.dispatch" -> ProtocolCommandIds.dispatch(task)
+                "task.return" -> {
+                    require(task.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}"))) { "退单编号无效" }
+                    ProtocolCommandIds.taskReturn(task)
+                }
                 "task.start" -> ProtocolCommandIds.taskStart(task)
                 "task.pause" -> ProtocolCommandIds.taskPause(task)
                 "task.resume" -> ProtocolCommandIds.taskResume(task)
@@ -142,7 +146,13 @@ object ProtocolCodec {
         require(envelope.version == 1) { "不支持的协议版本" }
         val body = envelope.payload
         val payload: Any = when (envelope.type) {
-            "task.dispatch" -> decodeTaskDispatch(body)
+            "task.dispatch" -> decodeTaskDispatch(body).also {
+                require(it.recheckOf == null || it.recheckOf != envelope.taskId) { "复检不能引用自身" }
+            }
+            "task.return" -> {
+                require(body.bool("accepted") && !body.bool("retryable", false)) { "未确认退单" }
+                TaskAckPayload(true, body.required("reason").also { require(it.isNotBlank() && it.length <= 256) })
+            }
             "step.draft", "step.complete" -> decodeStep(body, envelope.type == "step.draft")
             "task.ack", "task.start", "task.pause", "task.resume" ->
                 TaskAckPayload(body.bool("accepted"), body.string("reason"), body.bool("retryable", false))
@@ -216,6 +226,9 @@ object ProtocolCodec {
             }
             InspectionStep(step.required("id"), step.required("type"), step.required("title"), step.required("instruction"), req, fields)
         }
-        return TaskDispatchPayload(template, asset, assignee, steps, schedule, if (body.has("demo")) body.bool("demo") else null)
+        return TaskDispatchPayload(template, asset, assignee, steps, schedule,
+            if (body.has("demo")) body.bool("demo") else null,
+            if (body.has("recheckOf")) body.required("recheckOf") else null,
+            if (body.has("requiredPhotoStepIds")) body.strings("requiredPhotoStepIds") else null)
     }
 }

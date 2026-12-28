@@ -60,3 +60,16 @@ it('refuses to dispatch a held record to Android', () => {
   }).tasks[0];
   expect(() => toAndroidTaskDispatchJson({ ...original, status: 'needs_review' })).toThrow('待复查');
 });
+
+it('refuses historical dispatch and invalid reinspection links rather than silently dropping them', () => {
+  const [task] = applyCommand(createInitialState(), {
+    type: 'dispatch', commandId: 'current', assetId: 'asset-a03', assigneeId: 'worker-zhang',
+  }).tasks;
+  expect(() => toAndroidTaskDispatch({ ...task, status: 'completed' })).toThrow('历史任务');
+  const valid = { ...task, reinspectionOf: 'task-origin', requiredPhotoStepIds: [task.templateSnapshot.steps[1].id] };
+  for (const bad of [{ reinspectionOf: task.id }, { reinspectionOf: '' }, { requiredPhotoStepIds: [] },
+    { requiredPhotoStepIds: ['unknown'] }, { requiredPhotoStepIds: undefined }, { reinspectionOf: undefined },
+    { requiredPhotoStepIds: [...valid.requiredPhotoStepIds, ...valid.requiredPhotoStepIds] }]) {
+    expect(() => toAndroidTaskDispatch({ ...valid, ...bad })).toThrow('复检');
+  }
+});

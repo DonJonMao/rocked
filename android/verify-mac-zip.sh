@@ -32,7 +32,7 @@ if field.digest(pathlib.Path(archive)) != expected:
     sys.exit("ZIP digest mismatch")
 _, package, code, version = field.badging(previous)
 if (field.cert(previous) != pin or package != "com.inspection.demo.glass" or
-        (code, version) not in {(2, "0.2.0"), (3, "0.2.1")} or code >= field.VERSION_CODE):
+        (code, version) not in {(2, "0.2.0"), (3, "0.2.1"), (4, "0.2.1")} or code >= field.VERSION_CODE):
     sys.exit("An independently pinned previous Glass APK is required")
 (pathlib.Path(os.environ["SMOKE_ROOT"]) / "previous-code").write_text(str(code))
 print("Previous APK SHA-256", field.digest(pathlib.Path(previous)))

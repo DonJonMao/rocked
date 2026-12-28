@@ -5,9 +5,9 @@ let reportData;
 let photoUrls = [];
 let reportRequest = 0;
 let commandId = crypto.randomUUID();
-const states = { queued: '等待手机领取', received: '手机已领取', completed: '已完成归档', awaiting_photos: '等待照片 / 确认', complete: '已归档' };
+const states = { returned: '已退回 · 未归档', queued: '等待手机领取', received: '手机已领取', completed: '已完成归档', awaiting_photos: '等待照片 / 确认', complete: '已归档' };
 const results = { normal: '正常', abnormal: '异常', shutdown: '停机', standby: '待机', not_applicable: '不涉及' };
-const events = { 'task.dispatched': '任务已下发', 'task.received': '手机已领取任务', 'report.received': '报告已接收', 'report.finalized': '报告与照片已完整归档' };
+const events = { 'task.returned': '已退单并保留原记录', 'task.dispatched': '任务已下发', 'task.received': '手机已领取任务', 'report.received': '报告已接收', 'report.finalized': '报告与照片已完整归档' };
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -41,14 +41,39 @@ function selectTemplate() {
   $('template-summary').textContent = `${template.steps.length} 个步骤 · 模板 v${template.version} · 终端 ${catalog.deviceId}`;
 }
 
+async function returnTask(task) {
+  const payload = task.envelope.payload;
+  const label = `${payload.asset.name} · ${payload.assignee.name} · ${task.id}`;
+  const reason = window.prompt(`退回 ${label}，请填写原因（限 200 字）`);
+  if (reason === null) return;
+  if (!reason.trim() || reason.trim().length > 200) throw new Error('请填写 1 至 200 字的退单原因');
+  if (!window.confirm(`确认退回 ${label}？已收到的记录及照片将保留，该单无法再归档。请通知现场停止操作并在手机上重新领取。`)) return;
+  await api(`/tasks/${encodeURIComponent(task.id)}/return`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: reason.trim() }),
+  });
+  if (task.id === `task-${commandId}`) commandId = crypto.randomUUID();
+  message('服务器已退单，现场手机重新领取后同步退单状态。');
+  await refresh();
+}
+
+let refreshId = 0;
 async function refresh() {
+  const owner = ++refreshId;
   const [tasks, reports] = await Promise.all([api('/tasks').then(r => r.json()), api('/reports').then(r => r.json())]);
+  if (owner !== refreshId) return;
   $('tasks').replaceChildren(...tasks.map(task => {
     const row = node('tr');
     const payload = task.envelope.payload;
     const title = node('td', `${payload.template.name} / ${payload.asset.name}`);
     title.append(node('small', task.id));
     const state = node('td'); state.append(badge(task.status));
+    if (task.status === 'returned') {
+      state.append(node('small', `${time(task.returned_at)} · ${task.returned_by} · ${task.return_reason}`));
+    } else if (task.status === 'queued' || task.status === 'received') {
+      const button = node('button', '退回任务', 'secondary');
+      button.onclick = () => returnTask(task).catch(message);
+      state.append(button);
+    }
     row.append(title, node('td', payload.assignee.name), state, node('td', time(task.created_at)));
     return row;
   }));
@@ -144,7 +169,7 @@ async function showReport(taskId) {
     content.append(node('p', `${time(entry.occurred_at)} · ${label}`));
   }
   if (failedPhotos) content.append(node('p', `${failedPhotos} 张照片尚未加载，当前报告不可打印；上传完成后请重新打开报告。`));
-  $('print-report').disabled = failedPhotos > 0;
+  $('print-report').disabled = failedPhotos > 0 || data.state !== 'complete';
   $('report').scrollIntoView({ behavior: 'smooth' });
 }
 $('close-report').onclick = () => { reportRequest++; $('report').hidden = true; clearPhotos(); };

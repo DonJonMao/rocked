@@ -1,3 +1,4 @@
+import { intact } from '../services/photoIntegrity';
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { createInitialState, migrateCatalog } from '../data/seed';
 import type { AppState, AuditEvent, EvidencePhoto, Task } from '../domain/types';
@@ -14,7 +15,7 @@ export const DATABASE_NAME = 'wearable-inspection-demo';
 
 export interface StateRepository {
   load(): Promise<AppState>;
-  mutate(transition: (state: AppState) => AppState): Promise<AppState>;
+  mutate(transition: (state: AppState) => AppState, verifyTaskId?: string): Promise<AppState>;
 }
 
 export class StorageError extends Error {
@@ -28,7 +29,21 @@ export class StorageError extends Error {
 export class IndexedDbRepository implements StateRepository {
   private opening?: Promise<IDBPDatabase<InspectionDatabase>>;
 
+  private readonly damaged = new Set<string>();
+
   constructor(private readonly name = DATABASE_NAME) {}
+
+  // Integrity flags describe this read only, never replace the original file or hash.
+  private async verify(photos: EvidencePhoto[]) {
+    for (const photo of photos) {
+      delete photo.integrityError;
+      if (await intact(photo)) this.damaged.delete(photo.id);
+      else {
+        this.damaged.add(photo.id);
+        photo.integrityError = true;
+      }
+    }
+  }
 
   private database(): Promise<IDBPDatabase<InspectionDatabase>> {
     if (!this.opening) {
@@ -46,10 +61,13 @@ export class IndexedDbRepository implements StateRepository {
   }
 
   async load(): Promise<AppState> {
-    return this.mutate((state) => state);
+    const state = await this.mutate((current) => current);
+    // A read-only snapshot can be checked after its transaction has closed.
+    await this.verify(state.photos);
+    return state;
   }
 
-  async mutate(transition: (state: AppState) => AppState): Promise<AppState> {
+  async mutate(transition: (state: AppState) => AppState, verifyTaskId?: string): Promise<AppState> {
     const db = await this.database();
     // Reading, checking guards, updating associations and writing events share one transaction.
     // IndexedDB also serializes this across tabs connected to the same local database.
@@ -66,6 +84,21 @@ export class IndexedDbRepository implements StateRepository {
         tx.objectStore('photos').getAll(),
         tx.objectStore('events').getAll(),
       ]);
+      for (const photo of photos) {
+        if (this.damaged.has(photo.id)) photo.integrityError = true;
+      }
+      if (verifyTaskId && photos.length) {
+        const selected = photos.filter(photo => photo.taskId === verifyTaskId);
+        if (selected.length) {
+          // Decode and digest the actual rows used by this command. IndexedDB
+          // otherwise auto-commits across non-IDB awaits. A single outstanding
+          // key read keeps the write lock until validation, also across tabs.
+          let finished = false;
+          const checked = this.verify(selected).finally(() => { finished = true; });
+          do { await tx.objectStore('tasks').getKey(verifyTaskId); } while (!finished);
+          await checked;
+        }
+      }
       isNew = !configuration;
       previous = configuration ? { ...configuration, tasks, photos, events } : createInitialState();
       // getAll follows primary-key order; presentation and persisted arrays use chronological order.

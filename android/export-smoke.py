@@ -83,7 +83,9 @@ else: sys.exit(1)
 
     def test_inconsistent_report_cannot_authorize_cleanup_even_with_fresh_hashes(self):
         for kind in ('asset', 'unchecked', 'wrong-order', 'bad-summary', 'self-reference', 'dimensions', 'fake-image',
-                     'wrong-owner', 'missing-result', 'unconfirmed-step', 'no-reason', 'normal-958', 'png-crc'):
+                     'wrong-owner', 'missing-result', 'unconfirmed-step', 'no-reason', 'normal-958', 'png-crc',
+                     'worker', 'empty-name', 'missing-schedule', 'missing-shift', 'invalid-day', 'invalid-slot',
+                     'unknown-slot', 'unknown-shift', 'unrelated-retake', 'no-targets'):
             with self.subTest(kind=kind):
                 self.new_device()
                 with zipfile.ZipFile(BUNDLE) as z:
@@ -91,7 +93,25 @@ else: sys.exit(1)
                 report = json.loads(files['report.json'])
                 manifest = json.loads(files['manifest.json'])
                 done = report['steps'][3]['completion']
-                if kind == 'asset':
+                if kind == 'worker':
+                    del report['assignee']
+                elif kind == 'empty-name':
+                    report['assignee']['name'] = '  '
+                elif kind == 'missing-schedule':
+                    del report['schedule']
+                elif kind == 'missing-shift':
+                    del report['schedule']['shift']
+                elif kind == 'invalid-day':
+                    report['schedule']['date'] = '2026-02-29'
+                elif kind in ('invalid-slot', 'unknown-slot'):
+                    report['schedule']['timeSlot'] = '25:61' if kind == 'invalid-slot' else '13:19'
+                elif kind == 'unknown-shift':
+                    report['schedule']['shift'] = '未知'
+                elif kind in ('unrelated-retake', 'no-targets'):
+                    report['recheckOf'] = 'original'
+                    if kind == 'unrelated-retake':
+                        report['requiredPhotoStepIds'] = ['chiller-01']
+                elif kind == 'asset':
                     report['steps'][0]['completion']['assetCode'] = 'unrelated'
                 elif kind == 'wrong-owner':
                     report['asset']['id'] = 'outside-this-template'
@@ -160,6 +180,8 @@ else: sys.exit(1)
                     done.update({k: data[k] for k in ('result', 'note', 'readings', 'faultTime') if k in data})
                 rows.append(dict(step=step, completion=done, photos=[]))
             report = dict(status='completed', taskId=case['id'], template=template, asset=asset, steps=rows,
+                          assignee={'id': 'worker', 'name': '巡检员'},
+                          schedule={'date': '2026-12-28', 'timeSlot': template['timeSlots'][0], 'shift': '白班'},
                           totalStepCount=len(rows), completedStepCount=len(rows), flaggedStepCount=int(case['result'] != 'normal'))
             if case['expectedAccepted']:
                 check_report(report)
