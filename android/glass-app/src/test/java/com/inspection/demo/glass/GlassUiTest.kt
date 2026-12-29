@@ -377,7 +377,7 @@ class GlassUiTest {
         val final = draft.submit(draft.candidate()).copy(draft = Draft(confirmed = true))
         val original = store.save(null, final.submit(final.candidate()))
         val photo = original.photos.values.single()
-        val expected = original.recheck(catalog.listAssignees().last(), recheckSchedule, "B", setOf(photo.photoId))
+        val expected = original.recheck(catalog.listAssignees().last(), recheckSchedule, "B", setOf(photo.stepId))
         assertThrows(IllegalArgumentException::class.java) { store.save(null, expected) }
         open()
         tap("历史报告")
@@ -419,7 +419,15 @@ class GlassUiTest {
         val done = review.submit(review.candidate())
         val legacyReport = done.copy(recheckOf = source.id, report = done.report?.copy(recheckOf = source.id))
         legacyReport.checkShape()
-        assertTrue(source.canRecheck(listOf(source, legacyReport)))
+        assertEquals(setOf(photo.stepId), store.recheckSteps(source, listOf(source, legacyReport)))
+        // Even an intact legacy photo cannot prove what the old checklist required.
+        val photographed = prepareLocal("old-with-photo", withPhoto = true)
+        val checked = photographed.submit(photographed.candidate()).copy(draft = Draft(confirmed = true))
+        val completed = checked.submit(checked.candidate())
+        val oldDone = completed.copy(recheckOf = source.id, report = completed.report?.copy(recheckOf = source.id))
+        oldDone.checkShape()
+        assertTrue(store.missingSubmitted(oldDone).isEmpty())
+        assertEquals(setOf(photo.stepId), store.recheckSteps(source, listOf(source, oldDone)))
     }
 
     @Test fun interruptedKeyCannotConfirmAbortAfterLosingForeground() {
@@ -436,6 +444,35 @@ class GlassUiTest {
         assertEquals(active, store.load().single())
         assertEquals(active, saved)
         tap("确认中止")
+        assertNull(activity.job)
+        assertEquals("aborted", store.load().single().stopped?.status)
+    }
+
+    @Test fun interruptedButtonBroadcastCannotConfirmAbortAfterSleep() {
+        val active = store.save(null, prepareLocal())
+        open()
+        press(KeyEvent.KEYCODE_BACK)
+        tap("中止并保留记录")
+        tap("现场条件不允许")
+        find("确认中止")
+        loop.idleFor(java.time.Duration.ofMillis(500))
+        controller.windowFocusChanged(true)
+        fun send(action: String) {
+            activity.sendBroadcast(android.content.Intent(action))
+            settle()
+        }
+        val down = "com.android.action.ACTION_SPRITE_BUTTON_DOWN"
+        val up = "com.android.action.ACTION_SPRITE_BUTTON_UP"
+        val click = "com.rokid.glass3.action.button.CLICK"
+        send(down)
+        controller.pause().stop().restart().start().resume().windowFocusChanged(true)
+        send(up)
+        send(click)
+        assertEquals(active, store.load().single())
+        assertEquals(active, saved)
+        send(down)
+        send(up)
+        send(click)
         assertNull(activity.job)
         assertEquals("aborted", store.load().single().stopped?.status)
     }
@@ -1080,6 +1117,63 @@ class GlassUiTest {
 
     @Test
     @Config(shadows = [ConnectedService::class], instrumentedPackages = ["com.rokid.security.glass3.open.sdk"])
+    fun missingPhoneOriginalIsReplayedAndLaterLocalLossDoesNotLockTheWorkstation() {
+        val outbound = store.save(null, pendingPhoneReport())
+        val meta = outbound.photos.values.single()
+        val frozen = checkNotNull(outbound.pending)
+        open()
+        val channel = activity.connection()
+        val messages = ConnectedService.sent
+        messages.clear()
+        val request = PhotoAckPayload(meta.photoId, false, retryable = true, requestOriginal = true)
+        channel.onPhotoAck("other", request)
+        channel.onPhotoAck(saved.id, request.copy(photoId = "other"))
+        channel.onPhotoAck(saved.id, request.copy(requestOriginal = false))
+        settle()
+        assertTrue(messages.isEmpty())
+        repeat(2) { channel.onPhotoAck(saved.id, request) }
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (messages.isEmpty() && System.nanoTime() < until) {
+            Thread.sleep(5)
+            settle()
+        }
+        val upload = messages.single().first
+        assertEquals("photo.upload", upload.type)
+        assertEquals(saved.id, upload.taskId)
+        assertEquals(meta, ProtocolCodec.payload(upload, PhotoUploadPayload::class.java))
+        val accepted = PhotoAckPayload(meta.photoId, true)
+        channel.onPhotoAck("other", accepted)
+        channel.onPhotoAck(saved.id, accepted.copy(photoId = "other"))
+        settle()
+        assertEquals(1, messages.size)
+        repeat(2) { channel.onPhotoAck(saved.id, accepted) }
+        settle()
+        assertEquals(listOf("photo.upload", "step.complete"), messages.map { it.first.type })
+        assertEquals(frozen, ProtocolCodec.payload(messages.last().first, StepCompletePayload::class.java))
+        assertEquals(outbound, saved)
+        channel.onStepAck(saved.id, StepAckPayload(frozen.expectedStepId, frozen.revision, true, requestId = frozen.requestId))
+        settle()
+        assertTrue(saved.waitingTerminal)
+        assertTrue(store.photo(meta).delete())
+        channel.onTaskComplete(saved.id, TaskCompletePayload(true))
+        settle()
+        assertFalse(saved.active)
+        assertEquals(setOf(meta.photoId), saved.missingOnReceipt)
+        assertTrue(ui.message.contains("缺失"))
+        val options = mutableSetOf<String>()
+        repeat(8) { options += ui.selected; press(KeyEvent.KEYCODE_DPAD_RIGHT) }
+        assertTrue("查看缺图清单" in options)
+        assertFalse(options.any { it.contains("导出") })
+        tap("返回主页")
+        assertNull(activity.job)
+        controller.recreate()
+        settle()
+        assertNull(activity.job)
+        find("本机巡检")
+    }
+
+    @Test
+    @Config(shadows = [ConnectedService::class], instrumentedPackages = ["com.rokid.security.glass3.open.sdk"])
     fun terminalLossResendsOnlyOriginalStepOnSameSessionUntilConfirmed() {
         ConnectedService.sent.clear()
         val envelope = ProtocolCodec.decode(File("../../protocol/task-dispatch.example.json").readText())
@@ -1160,12 +1254,75 @@ class GlassUiTest {
         assertEquals(current, store.load().single().records[current.expectedStepId])
     }
 
+    private fun pendingPhoneReport(): Job {
+        val draft = prepareLocal(withPhoto = true)
+        val final = draft.submit(draft.candidate()).copy(local = false, draft = Draft(confirmed = true))
+        return final.submit(final.candidate())
+    }
+
+    @Test fun pairedReturnRetainsTheOriginalAndAdmitsOnlyTheNamedReinspection() {
+        val pending = pendingPhoneReport()
+        val sent = checkNotNull(pending.pending)
+        val prior = store.save(null, pending.acknowledge(StepAckPayload(sent.expectedStepId, sent.revision, true,
+            requestId = sent.requestId)))
+        assertTrue(prior.waitingTerminal)
+        val meta = prior.photos.values.single()
+        assertTrue(store.photo(meta).delete())
+        open()
+        val channel = activity.connection()
+        val replacement = prior.task.copy(recheckOf = prior.id, requiredPhotoStepIds = listOf(meta.stepId))
+        val expected = ProtocolCodec.dispatch("again", replacement, now())
+        // The new dispatch may arrive first. It cannot unilaterally stop the old task.
+        channel.onDispatch(expected)
+        settle()
+        assertEquals(prior, saved)
+        val decision = TaskAckPayload(true, "证据缺失，已创建关联复检", replacementTaskId = "again")
+        channel.onTaskReturn(prior.id, decision)
+        channel.onDispatch(ProtocolCodec.dispatch("other", replacement, now()))
+        channel.onDispatch(ProtocolCodec.dispatch("again", replacement.copy(recheckOf = "foreign"), now()))
+        channel.onDispatch(ProtocolCodec.dispatch("again", prior.task, now()))
+        settle()
+        assertNull(activity.job)
+        val retained = store.load().single()
+        assertEquals("returned", retained.stopped?.status)
+        assertEquals(decision.reason, retained.stopped?.reason)
+        assertEquals(prior.records, retained.records)
+        assertEquals(prior.photos, retained.photos)
+        assertNull(retained.report)
+        assertSame(channel, activity.connection())
+        channel.onTaskReturn(prior.id, decision)
+        channel.onDispatch(expected)
+        channel.onTaskComplete(prior.id, TaskCompletePayload(true))
+        settle()
+        assertEquals("again", saved.id)
+        assertEquals(replacement, saved.task)
+        assertFalse(saved.started)
+        controller.recreate()
+        settle()
+        assertEquals(replacement, saved.task)
+        assertEquals(retained, store.load().single { it.id == prior.id })
+    }
+
+    @Test fun leavingReplacementReceptionAllowsOrdinaryDispatchAgain() {
+        val prior = store.save(null, pendingPhoneReport())
+        open()
+        val channel = activity.connection()
+        channel.onTaskReturn(prior.id, TaskAckPayload(true, "待补证", replacementTaskId = "again"))
+        settle()
+        tap("返回")
+        tap("接收手机任务")
+        activity.accept(ProtocolCodec.dispatch("next", prior.task, now()))
+        settle()
+        assertEquals("next", saved.id)
+        assertFalse(saved.started)
+    }
+
     @Test fun phoneReturnArchivesPendingDraftAndIgnoresLateAcknowledgement() {
         val initial = quickTask().copy(local = false)
         val outbound = store.save(null, initial.submit(initial.candidate()))
         open()
         val channel = activity.connection()
-        channel.onTaskReturn(outbound.id, "巡检对象选错")
+        channel.onTaskReturn(outbound.id, TaskAckPayload(true, "巡检对象选错"))
         settle()
         assertNull(activity.job)
         val returned = store.load().single()

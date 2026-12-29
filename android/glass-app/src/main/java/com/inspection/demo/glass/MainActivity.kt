@@ -40,7 +40,15 @@ class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val history = mutableListOf<Job>()
     private var damaged = emptySet<String>()
-    private var receiving = false
+    private sealed interface Reception {
+        data object Open : Reception
+        data class Replacement(val original: Job, val expectedId: String) : Reception {
+            fun matches(id: String, task: TaskDispatchPayload) =
+                id == expectedId && task.recheckOf == original.id && !task.requiredPhotoStepIds.isNullOrEmpty() &&
+                    task.asset == original.task.asset && task.template == original.task.template && task.steps == original.task.steps
+        }
+    }
+    private var receiving: Reception? = null
     private var visible = false
     private var closed = false
     private val events = ArrayDeque<() -> Unit>()
@@ -55,32 +63,19 @@ class MainActivity : Activity() {
     private var lens: GlassPhotoCapture? = null
     private var link: RokidGlassTransport? = null
     private val relay = PhotoRelay { screen.status(it) }
+    private var replayPhoto: String? = null
     private var retryCount = 0
     private var restoring = true
     private var unreadable = 0
     private val timeout = Runnable { job?.let { retryPending(it, true) } }
     private val receiver = object : BroadcastReceiver() {
-        private var longPress = false
-        private var longReleasedAt = -1_000L
         override fun onReceive(context: Context, intent: Intent) {
             if (!visible || !hasWindowFocus()) return
             when (intent.action) {
-                BUTTON_DOWN -> {
-                    longPress = false
-                    longReleasedAt = -1_000L
-                    return
-                }
-                BUTTON_LONG -> { longPress = true; return }
-                BUTTON_UP -> {
-                    if (longPress) longReleasedAt = android.os.SystemClock.uptimeMillis()
-                    longPress = false
-                    return
-                }
-                CLICK -> {
-                    if (longPress || android.os.SystemClock.uptimeMillis() - longReleasedAt < 280L) return
-                    keys.activate(0, "button")
-                }
-                DOUBLE -> keys.activate(2, "button")
+                BUTTON_DOWN -> { keys.buttonDown(); return }
+                BUTTON_LONG -> { keys.buttonLong(); return }
+                BUTTON_UP -> { keys.buttonUp(); return }
+                CLICK, DOUBLE -> if (!keys.buttonClick(intent.action == DOUBLE)) return
                 else -> return
             }
             if (isOrderedBroadcast) abortBroadcast()
@@ -111,7 +106,6 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        visible = true
         ContextCompat.registerReceiver(this, receiver, IntentFilter(CLICK).apply {
             addAction(DOUBLE)
             addAction(BUTTON_DOWN)
@@ -123,10 +117,17 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        visible = true
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) keys.cancelPress()
+        super.onWindowFocusChanged(hasFocus)
+    }
+
     override fun onPause() {
+        visible = false
         // A press that began before sleep or a permission dialog cannot confirm on return.
         keys.cancelPress()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -209,7 +210,6 @@ class MainActivity : Activity() {
                 if (unreadable > 0) screen.error("另有 ${unreadable} 份记录损坏，已保留，暂停新建")
                 if (invalid.isNotEmpty()) warnDamage(saved)
                 if (!saved.local) {
-                    receiving = true
                     connect()
                     retryPending(saved)
                 }
@@ -231,6 +231,9 @@ class MainActivity : Activity() {
             job = saved
             if (before == null) retryCount = 0
             screen.status("本机已保存")
+            if (!saved.active || (before?.pending != null && saved.pending == null && saved.index == before.index)) {
+                stopReplay()
+            }
             if (!saved.active) {
                 history.add(0, saved)
                 main.removeCallbacks(timeout)
@@ -253,7 +256,7 @@ class MainActivity : Activity() {
             return
         }
         job = null
-        receiving = false
+        receiving = null
         damaged = emptySet()
         link?.release()
         link = null
@@ -269,15 +272,21 @@ class MainActivity : Activity() {
         }
         screen.show("巡检工作台", "左右滑动选择，单击确认。\n本机巡检可离线保存。", listOf(
             Action("本机巡检", ::templates),
-            Action("接收手机任务") {
-                receiving = true
-                screen.show("接收手机任务", "请在 Android 手机选择本机并派单。收到任务后需手动开始。",
-                    listOf(Action("重新连接", ::connect), Action("返回", ::home)), onBack = ::home)
-                connect()
-            },
+            Action("接收手机任务") { receive(Reception.Open) },
             Action("历史报告", ::reports),
             Action("设备检查", ::device),
         )) { finish() }
+    }
+
+    private fun receive(mode: Reception) {
+        receiving = mode
+        val notice = when (mode) {
+            Reception.Open -> "请在 Android 手机选择本机并派单。收到任务后需手动开始。"
+            is Reception.Replacement -> "原单已退回保留。仅接收指定复检单，收到后需手动开始。"
+        }
+        screen.show("接收手机任务", notice,
+            listOf(Action("重新连接", ::connect), Action("返回", ::home)), onBack = ::home)
+        if (mode == Reception.Open) connect()
     }
 
     private fun device() {
@@ -309,7 +318,7 @@ class MainActivity : Activity() {
         template: Building4Catalog.TemplateOption,
         asset: Building4Catalog.AssetOption,
         prior: Job? = null,
-        missing: Set<String> = emptySet(),
+        requiredSteps: Set<String> = emptySet(),
     ) {
         val id = "glass-" + uuid()
         var date = LocalDate.now().toString()
@@ -332,7 +341,7 @@ class MainActivity : Activity() {
             }
             if (confirm && time != null && shift != null && user != null) {
                 val schedule = InspectionSchedule(date, checkNotNull(time), shift, engineer)
-                val proposed = prior?.recheck(checkNotNull(user), schedule, id, missing)
+                val proposed = prior?.recheck(checkNotNull(user), schedule, id, requiredSteps)
                     ?: Job(id, catalog.loadTask(template.id, asset.id, id, checkNotNull(user), schedule), true)
                 val summary = "${asset.name} · ${asset.code}\n${asset.location}\n$date  $time  $shift\n执行人 ${proposed.task.assignee.name}"
                 val title = if (prior == null) "核对建单" else "核对复检"
@@ -391,7 +400,7 @@ class MainActivity : Activity() {
     internal fun connection() = link ?: RokidGlassTransport(applicationContext).apply {
         onStatus = { msg -> main.post { if (!closed && !screen.busy) screen.status(msg) } }
         onDispatch = { envelope -> event { accept(envelope) } }
-        onTaskReturn = { id, reason -> event { returnTask(id, reason) } }
+        onTaskReturn = { id, ack -> event { returnTask(id, ack) } }
         onStepAck = { id, ack -> event { stepAck(id, ack) } }
         onPhotoAck = { id, ack -> event { photoAck(id, ack) } }
         onTaskComplete = { id, terminal -> event {
@@ -424,20 +433,28 @@ class MainActivity : Activity() {
         if (permissions.isEmpty()) connection().initialize() else requestPermissions(permissions.toTypedArray(), PHONE_PERMISSION)
     }
 
-    private fun returnTask(id: String, reason: String) {
+    private fun returnTask(id: String, ack: TaskAckPayload) {
         // A return can arrive before delivery or after a different job has started.
         // Persist the task-specific decision first. Never ACK it as a new dispatch.
-        io("核对退单…", { store.returnRemote(id, reason) }, {
+        io("核对退单…", { store.returnRemote(id, checkNotNull(ack.reason)) }, {
             screen.error("退单未保存，请从手机重发退单")
         }) { returned ->
             if (returned != null && job?.let { it.id == id && !it.local && it.active } == true) {
                 main.removeCallbacks(timeout)
+                stopReplay()
                 returned.sending.forEach(relay::stop)
                 stopCamera()
                 history.add(0, returned)
                 job = null
-                home()
-                screen.status("手机已退单，记录已保留")
+                damaged = emptySet()
+                val replacement = ack.replacementTaskId
+                if (replacement != null) {
+                    // Keep the connection while the paired dispatch waits behind this durable write.
+                    receive(Reception.Replacement(returned, replacement))
+                } else {
+                    home()
+                    screen.status("手机已退单，记录已保留")
+                }
             }
         }
     }
@@ -450,11 +467,13 @@ class MainActivity : Activity() {
             ProtocolCodec.payload(envelope, TaskDispatchPayload::class.java) as TaskDispatchPayload
         }.getOrNull()
         val existing = (history + listOfNotNull(job)).find { it.id == id }
+        val mode = receiving
         val reason = when {
             task == null -> "无效派单"
             existing?.stopped?.status == "returned" -> "任务已退回"
             existing != null -> if (!existing.local && existing.task == task) null else "同一任务编号内容冲突"
-            !receiving || job != null -> "已有任务或未进入接收页"
+            mode == null || job != null -> "已有任务或未进入接收页"
+            mode is Reception.Replacement && !mode.matches(id, task) -> "只接收原单指定的关联复检"
             else -> catalog.validateImportedTask(task).firstOrNull()
         }
         if (reason != null || existing != null) {
@@ -468,6 +487,7 @@ class MainActivity : Activity() {
                 link?.sendTaskAck(id, false, message, retryable = !returned)
             }
         }) {
+            receiving = null
             render()
             link?.sendTaskAck(id)
         }
@@ -514,6 +534,9 @@ class MainActivity : Activity() {
             schedule?.engineer?.let { "值班工程师 $it（非签字）" },
             template.source?.let { "${it.file} 第${it.page}页 ${it.section}" },
             "${saved.mode} · ${saved.demo}", saved.id, saved.recheckOf?.let { "复检原单 $it" },
+            if (!saved.local && saved.finished != null) "手机已确认，服务端状态请查手机" else null,
+            saved.missingOnReceipt?.joinToString("、", prefix = "收到确认时本机缺图：") { saved.photoLabel(saved.photos.getValue(it)) },
+            *linkedRechecks(saved).toTypedArray(),
             requiredPhotoStepIds?.let { ids ->
                 "复检必拍：" + steps.filter { it.id in ids }.joinToString("、") { it.title }
             }).joinToString("\n")
@@ -533,14 +556,14 @@ class MainActivity : Activity() {
             saved.pending != null || saved.waitingTerminal -> {
                 val original = saved.recovery
                 val message = if (original == null) "旧版末项详情缺失，请从原手机恢复原单并重发终态"
-                    else if (saved.waitingTerminal) "末项已确认，正在核对手机归档"
+                    else if (saved.waitingTerminal) "末项已确认，正在核对手机记录"
                     else "原记录已锁定，等待手机确认。\n${summary(saved, original).take(32)}"
                 val actions = buildList {
                     if (original != null) {
                         add(Action("查看原记录") {
                             readPages(screen, "待确认", summary(saved, original)) { render() }
                         })
-                        add(Action("重试原记录") { retryCount = 0; retryPending(saved); screen.status("仍待手机确认") })
+                        add(Action("重试原记录") { stopReplay(); retryCount = 0; retryPending(saved); screen.status("仍待手机确认") })
                     }
                     if (original == null) add(Action("重查终态") { retryCount = 0; retryPending(saved) })
                     add(Action("重连手机", ::connect))
@@ -623,14 +646,14 @@ class MainActivity : Activity() {
     }
 
     // Close first. If the process dies before the second commit, history can start the recheck.
-    private fun startRecheck(prior: Job, missing: Set<String>) {
+    private fun startRecheck(prior: Job, requiredSteps: Set<String>) {
         if (job?.active == true) { screen.error("请先处理当前任务"); return }
         job = null
         damaged = emptySet()
         val template = prior.task.template
         val asset = prior.task.asset
         configure(Building4Catalog.TemplateOption(template.id, template.name),
-            Building4Catalog.AssetOption(asset.id, asset.name, asset.code, asset.location), prior, missing)
+            Building4Catalog.AssetOption(asset.id, asset.name, asset.code, asset.location), prior, requiredSteps)
     }
 
     private fun confirmRecheck(saved: Job, back: () -> Unit) {
@@ -638,11 +661,11 @@ class MainActivity : Activity() {
             Action("返回", back),
             Action("确认转入复检") {
                 if (!saved.active) {
-                    io("复核照片…", { store.missingSubmitted(saved) }) { ids ->
-                        if (ids.isEmpty() && saved.stopped == null) {
+                    io("复核照片…", { store.recheckSteps(saved) }) { steps ->
+                        if (steps.isEmpty()) {
                             back()
-                            screen.status("照片完整，无需复检")
-                        } else startRecheck(saved, ids)
+                            event { screen.status("无新增缺图，请核对关联复检记录") }
+                        } else startRecheck(saved, steps)
                     }
                 } else if (saved === job && saved.canStop) {
                     stopCamera()
@@ -650,7 +673,10 @@ class MainActivity : Activity() {
                         damaged = invalid
                         val ids = priorDamage(saved).toSet()
                         if (ids.isEmpty()) { render(); screen.status("请重新核对记录"); return@io }
-                        persist(saved.stop("前序照片缺失或损坏", ids)) { startRecheck(checkNotNull(job), ids) }
+                        persist(saved.stop("前序照片缺失或损坏", ids)) {
+                            val source = checkNotNull(job)
+                            startRecheck(source, source.missingSteps())
+                        }
                     }
                 }
             }
@@ -917,11 +943,13 @@ class MainActivity : Activity() {
         else -> "已完成"
     }
 
+    private fun linkedRechecks(saved: Job) = (history + listOfNotNull(job?.takeIf { it.active }))
+        .filter { it.local && it.recheckOf == saved.id }
+        .map { "关联复检 ${it.id} · ${if (it.active) "进行中" else it.statusName()}" }
+
     private fun stoppedReport(saved: Job) {
         val stop = checkNotNull(saved.stopped)
-        val children = (history + listOfNotNull(job?.takeIf { it.active })).filter { it.local && it.recheckOf == saved.id }
         val details = listOfNotNull(details(saved), stop.at, stop.reason,
-            *children.map { "关联复检 ${it.id} · ${if (it.active) "进行中" else it.statusName()}" }.toTypedArray(),
             *stop.damaged.map { saved.photoLabel(saved.photos.getValue(it)) + " 缺失或损坏" }.toTypedArray())
         screen.show("${saved.statusName()} · 只读", "${saved.task.asset.name} · ${saved.index} 项已交\n${stop.reason}\n${stop.at}", buildList {
             add(Action(if (saved.local) "查看中止信息" else "查看退单信息") { readPages(screen, saved.statusName(), details.joinToString("\n")) { stoppedReport(saved) } })
@@ -935,7 +963,7 @@ class MainActivity : Activity() {
             saved.currentPhotos.forEachIndexed { i, meta ->
                 add(Action("草稿照片 ${i + 1}") { showPhoto(saved, meta) { stoppedReport(saved) } })
             }
-            if (saved.canRecheck(history) && job?.active != true && unreadable == 0) {
+            if (saved.canInspectEvidence && job?.active != true && unreadable == 0) {
                 add(Action("开始复检") { confirmRecheck(saved) { stoppedReport(saved) } })
             }
             add(Action("返回", ::reports))
@@ -943,10 +971,20 @@ class MainActivity : Activity() {
     }
 
     private fun report(saved: Job, back: () -> Unit) {
+        if (saved.finished != null && saved.photos.isNotEmpty()) {
+            io("核对报告照片…", { store.missingSubmitted(saved) }) { missing ->
+                displayReport(saved, back, missing)
+            }
+        } else displayReport(saved, back, emptySet())
+    }
+
+    private fun displayReport(saved: Job, back: () -> Unit, missing: Set<String>) {
         val final = saved.finished != null
         val report = saved.report ?: saved.preview()
         val title = when {
             !final -> "进行中 · 预览"
+            missing.isNotEmpty() -> if (saved.local) "已完成 · 本机缺图" else "手机已确认 · 本机缺图"
+            saved.legacyRecheck -> "旧版复检 · 补证待核实"
             saved.local -> "本机已保存 · 最终报告"
             else -> "手机已确认 · 最终报告"
         }
@@ -958,11 +996,20 @@ class MainActivity : Activity() {
                 readPages(screen, "报告信息", details(saved) + "\n" + saved.finished.orEmpty()) { report(saved, back) }
             })
             add(Action("逐项查看") { records(saved) { report(saved, back) } })
-            if (saved.canRecheck(history) && job?.active != true && unreadable == 0) {
+            if (saved.canInspectEvidence && job?.active != true && unreadable == 0) {
                 add(Action("检查缺图并复检") { confirmRecheck(saved) { report(saved, back) } })
             }
-            if (saved.report != null) add(Action("导出本单与照片") {
-                screen.show("确认导出", "仅本单，写入共享下载目录。\n现场请用受控设备，取回后清理临时副本。", listOf(
+            if (missing.isNotEmpty()) {
+                add(Action("查看缺图清单") {
+                    val gaps = missing.joinToString("\n") { saved.photoLabel(saved.photos.getValue(it)) }
+                    readPages(screen, "本机缺图", gaps) { report(saved, back) }
+                })
+                add(Action("重新核验原图") { report(saved, back) })
+            }
+            val exportLabel = if (saved.legacyRecheck) "取回旧版原件" else "导出本单与照片"
+            if (saved.report != null && missing.isEmpty()) add(Action(exportLabel) {
+                val notice = if (saved.legacyRecheck) "旧版无补拍清单，仅供核对，请保留原件。" else "仅本单，写入共享下载目录。"
+                screen.show("确认导出", "$notice\n现场请用受控设备，取回后清理临时副本。", listOf(
                     Action("取消") { report(saved, back) },
                     Action("确认导出") {
                         io("导出中…", { exportReport(this@MainActivity, saved.report, store) },
@@ -977,7 +1024,11 @@ class MainActivity : Activity() {
             add(Action(if (back == ::home) "返回主页" else "返回", back))
         }
         screen.show(title, "${saved.task.asset.name}\n$stats", actions, onBack = back)
-        if (saved.legacyCount > 0) screen.error("旧版详情缺失，统计不全，请查原手机记录")
+        when {
+            missing.isNotEmpty() -> screen.error(if (saved.local) "原单只读，请核对关联复检" else "本机原图缺失，请核对手机原件")
+            saved.legacyRecheck -> screen.error("旧单无补拍清单，请从原单核实或复检")
+            saved.legacyCount > 0 -> screen.error("旧版详情缺失，统计不全，请查原手机记录")
+        }
     }
 
     private fun capture(saved: Job) {
@@ -1059,7 +1110,8 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
         if (requestCode == PHONE_PERMISSION) {
-            if (receiving && granted) connection().initialize() else screen.error("手机通信未获权限，可在系统设置授权后重试")
+            if (receiving == null && job?.let { it.active && !it.local } != true) return
+            if (granted) connection().initialize() else screen.error("手机通信未获权限，可在系统设置授权后重试")
             return
         }
         val request = permission?.takeIf { it.first == requestCode }?.second ?: return
@@ -1078,8 +1130,30 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun stopReplay() {
+        replayPhoto?.let(relay::stop)
+        replayPhoto = null
+    }
+
     private fun photoAck(id: String, ack: PhotoAckPayload) {
-        val saved = job?.takeIf { it.id == id && !it.local && ack.photoId in it.sending } ?: return
+        val saved = job?.takeIf { it.id == id && !it.local && it.active } ?: return
+        if (ack.requestOriginal) {
+            val meta = saved.originalForRetry(id, ack) ?: return
+            if (replayPhoto != meta.photoId) stopReplay()
+            replayPhoto = meta.photoId
+            relay.send(store.photo(meta), meta, { link?.sendMetadata(id, meta) })
+            return
+        }
+        if (ack.photoId == replayPhoto) {
+            if (!ack.accepted && ack.retryable) return
+            stopReplay()
+            if (ack.accepted) {
+                retryCount = 0
+                retryPending(saved)
+            } else screen.error("手机拒绝原图，请核对手机记录")
+            return
+        }
+        if (ack.photoId !in saved.sending) return
         val next = saved.photoAck(ack)
         if (next === saved) {
             screen.error("手机暂未保存照片，原图已保留，可重发")

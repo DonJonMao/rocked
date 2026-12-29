@@ -53,7 +53,7 @@ android {
         applicationId = glassApplicationId
         minSdk = 29
         targetSdk = 34
-        versionCode = 5
+        versionCode = 6
         versionName = "0.2.1"
         buildConfigField("String", "ROKID_CLIENT_ID", buildConfigString("rokid.clientId"))
     }

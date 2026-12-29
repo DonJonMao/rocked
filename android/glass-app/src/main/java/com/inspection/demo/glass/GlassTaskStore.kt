@@ -52,6 +52,8 @@ internal data class Job(
     val stopped: StopRecord? = null,
     // Legacy local snapshots stored the link here before dispatches carried it.
     val recheckOf: String? = task.recheckOf,
+    // Immutable observation at phone confirmation. Export always checks the current files.
+    val missingOnReceipt: Set<String>? = null,
 ) {
     val current get() = task.steps.getOrNull(index)
     val active get() = finished == null && stopped == null
@@ -77,36 +79,41 @@ internal data class Job(
         return copy(paused = false, capture = null, stopped = StopRecord(status, reason, now(), damaged))
     }
 
-    // Cancelled attempts and legacy reports missing the requested evidence do not resolve a source.
-    fun canRecheck(jobs: Collection<Job>): Boolean {
-        if (!local || (stopped?.status != "review" && (finished == null || photos.isEmpty()))) return false
-        return jobs.none { child ->
-            child.local && child.recheckOf == id && child.stopped?.status !in setOf("cancelled", "aborted") &&
-                !(child.finished != null && child.legacyRecheck && stopped?.damaged.orEmpty().any { key ->
-                    child.records[photos.getValue(key).stepId]?.photoIds.isNullOrEmpty()
-                })
+    val canInspectEvidence get() = local && (stopped?.status == "review" || (finished != null && photos.isNotEmpty()))
+
+    /** A stopped inspection owes its inherited targets too. A finished inspection already met them. */
+    fun missingSteps(missing: Set<String> = emptySet()): Set<String> {
+        require(canInspectEvidence)
+        val required = mutableSetOf<String>()
+        if (stopped != null) required += task.requiredPhotoStepIds.orEmpty()
+        for (photoId in stopped?.damaged.orEmpty() + missing) {
+            val stepId = photos.getValue(photoId).stepId
+            require(photoId in records.getValue(stepId).photoIds)
+            required += stepId
         }
+        return required
     }
 
     fun recheck(
         assignee: InspectionAssignee,
         schedule: InspectionSchedule,
         newId: String = "glass-" + uuid(),
-        missing: Set<String> = emptySet(),
+        steps: Set<String> = missingSteps(),
     ): Job {
-        require(local && (stopped?.status == "review" || finished != null) && newId != id)
-        // Previously diagnosed damage stays due even if that file later reappears.
-        val damaged = stopped?.damaged.orEmpty() + missing
-        require(damaged.isNotEmpty())
-        val required = task.requiredPhotoStepIds.orEmpty().toMutableSet()
-        for (photoId in damaged) {
-            val stepId = photos.getValue(photoId).stepId
-            require(photoId in records.getValue(stepId).photoIds)
-            required += stepId
-        }
+        require(canInspectEvidence && newId != id && steps.isNotEmpty())
+        val targets = task.steps.map { it.id }.filter { it in steps }
+        require(targets.size == steps.size)
         val replacement = task.copy(assignee = assignee, schedule = schedule, recheckOf = id,
-            requiredPhotoStepIds = task.steps.map { it.id }.filter { it in required })
+            requiredPhotoStepIds = targets)
         return Job(newId, replacement, local = true)
+    }
+
+    /** Only a frozen or recorded step can supply an original. Never relay a draft. */
+    fun originalForRetry(taskId: String, ack: PhotoAckPayload): PhotoUploadPayload? {
+        if (local || !active || taskId != id || !ack.requestOriginal || ack.accepted || !ack.retryable) return null
+        val meta = photos[ack.photoId] ?: return null
+        val submitted = records[meta.stepId] ?: pending?.takeIf { it.expectedStepId == meta.stepId }
+        return meta.takeIf { it.photoId in submitted?.photoIds.orEmpty() }
     }
 
     fun photoLabel(meta: PhotoUploadPayload): String {
@@ -178,6 +185,9 @@ internal data class Job(
         require(id.isNotBlank() && task.steps.size >= 3 && index in 0..task.steps.size && legacyCount in 0..index)
         require(serial >= 0 && (recheckOf == null || (recheckOf.isNotBlank() && recheckOf != id)))
         require(legacyRecheck || task.recheckOf == recheckOf)
+        missingOnReceipt?.let { ids ->
+            require(!local && finished != null && ids.all { id -> id in records[photos.getValue(id).stepId]?.photoIds.orEmpty() })
+        }
         stopped?.let { stop ->
             require(finished == null && report == null && capture == null && !paused)
             require(stop.reason.isNotBlank() && stop.reason.length <= 256 && OffsetDateTime.parse(stop.at).year > 0)
@@ -283,13 +293,31 @@ internal class GlassTaskStore(context: Context) {
         all.sortedByDescending { it.archivedAt }
     }
 
-    fun damaged(job: Job): Set<String> = job.photos.filterValues { meta ->
-        runCatching { EvidenceArchive.verify(photo(meta), meta) }.isFailure
-    }.keys
+    private fun intact(meta: PhotoUploadPayload) =
+        runCatching { EvidenceArchive.verify(photo(meta), meta) }.isSuccess
 
-    fun missingSubmitted(job: Job): Set<String> = damaged(job).filterTo(mutableSetOf()) { id ->
-        val meta = job.photos.getValue(id)
-        id in job.records[meta.stepId]?.photoIds.orEmpty()
+    fun damaged(job: Job): Set<String> = job.photos.filterValues { !intact(it) }.keys
+
+    fun missingSubmitted(job: Job): Set<String> = job.records.values
+        .flatMap { it.photoIds }.filterTo(mutableSetOf()) { !intact(job.photos.getValue(it)) }
+
+    /** Trace each missing step only through children that were assigned to replace it.
+     * A review in progress owns its targets. Unscoped legacy reports cannot prove coverage. */
+    fun recheckSteps(source: Job, jobs: Collection<Job> = load()): Set<String> {
+        val due = source.missingSteps(missingSubmitted(source))
+        if (due.isEmpty()) return due
+        val replacements = jobs.filter {
+            it.local && !it.legacyRecheck && it.recheckOf != null && (it.finished != null || it.stopped?.status == "review")
+        }.map { child ->
+            RecheckEvidence(child.id, child.task) { step ->
+                // An interrupted retake already owns its targets, resume from that record.
+                if (child.stopped?.status == "review") true else {
+                    val ids = child.records.getValue(step).photoIds
+                    ids.isNotEmpty() && ids.all { intact(child.photos.getValue(it)) }
+                }
+            }
+        }
+        return remainingPhotoSteps(source.id, due, replacements)
     }
 
     fun wasReturned(taskId: String): Boolean = synchronized(lock) {
@@ -322,9 +350,8 @@ internal class GlassTaskStore(context: Context) {
             require(proposed.stopped == null && !returnMarker(proposed.id).exists())
             if (proposed.local) proposed.recheckOf?.let { source ->
                 val prior = jobs.single { it.id == source }
-                require(prior.canRecheck(jobs))
                 require(proposed == prior.recheck(proposed.task.assignee, requireNotNull(proposed.task.schedule),
-                    proposed.id, missingSubmitted(prior)))
+                    proposed.id, recheckSteps(prior, jobs)))
             }
             require(!file.exists() && TaskGuard.validateDispatch(proposed.task).isEmpty())
         } else {
@@ -337,6 +364,12 @@ internal class GlassTaskStore(context: Context) {
                 require(before.canStop && proposed == before.copy(paused = false, capture = null, stopped = stop))
                 require((stop.status == "cancelled") == before.untouched)
                 if (stop.status == "review") require(stop.damaged == missingSubmitted(before))
+            }
+            before.pending?.let { frozen ->
+                require(proposed.photos == before.photos && (proposed.pending == null || proposed.pending == frozen))
+                if (proposed.index != before.index) {
+                    require(proposed.index == before.index + 1 && proposed.records[frozen.expectedStepId] == frozen)
+                }
             }
             require(before.records.all { (key, record) -> proposed.records[key] == record })
             require(before.photos.values.filter { it.stepId in before.previousIds }.all { proposed.photos[it.photoId] == it })
@@ -359,11 +392,12 @@ internal class GlassTaskStore(context: Context) {
                 }
             }
         }
-        if (before != null && (before.index != proposed.index || proposed.finished != null ||
-                before.pending != proposed.pending && proposed.pending != null)) {
-            // The phone can archive immediately on final dispatch. Verify before locking its outbox.
-            val finalDispatch = proposed.pending != null && before.index == before.task.steps.lastIndex
-            val evidence = if (proposed.finished != null || finalDispatch) proposed.photos.values else before.currentPhotos
+        // Outbound submissions require intact originals before either device can commit.
+        // Inbound confirmations record the phone's already durable decision. Local loss
+        // must not prevent replay of that decision or keep the active slot reserved.
+        require(proposed.missingOnReceipt == before?.missingOnReceipt)
+        if (before != null && before.pending == null && (proposed.pending != null || proposed.index != before.index)) {
+            val evidence = if (before.index == before.task.steps.lastIndex) proposed.photos.values else before.currentPhotos
             evidence.forEach { meta ->
                 try {
                     EvidenceArchive.verify(photo(meta), meta)
@@ -372,7 +406,9 @@ internal class GlassTaskStore(context: Context) {
                 }
             }
         }
-        val next = proposed.copy(serial = proposed.serial + 1)
+        val missing = if (!proposed.local && proposed.finished != null)
+            missingSubmitted(proposed).takeIf { it.isNotEmpty() } else null
+        val next = proposed.copy(serial = proposed.serial + 1, missingOnReceipt = missing)
         write(next)
         // A process can die after the private rename but before linking the new photo.
         // Only discard the original request's unlinked file on an explicit cancel/retry.

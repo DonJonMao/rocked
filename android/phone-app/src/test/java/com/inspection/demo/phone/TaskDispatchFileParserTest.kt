@@ -39,6 +39,15 @@ class TaskDispatchFileParserTest {
         assertEquals("task-web-1", parsed.taskId)
         assertEquals("现场巡检", parsed.payload.template.name)
         assertEquals("A1", parsed.payload.asset.code)
+        val recheck = payload.copy(recheckOf = parsed.taskId, requiredPhotoStepIds = listOf("check"))
+        val dispatch = ProtocolCodec.dispatch("new", recheck, "2026-11-06T10:00:00+08:00")
+        assertEquals(2, dispatch.version)
+        for (version in listOf(1, 2)) {
+            val decoded = TaskDispatchFileParser.parse(ProtocolCodec.encode(dispatch.copy(version = version))).getOrThrow()
+            assertEquals(recheck, decoded.payload)
+            assertEquals(2, ProtocolCodec.dispatch(decoded.taskId, decoded.payload, dispatch.sentAt).version)
+        }
+        assertTrue(TaskDispatchFileParser.parse(ProtocolCodec.encode(dispatch.copy(version = 3))).isFailure)
     }
 
     @Test

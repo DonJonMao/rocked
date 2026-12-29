@@ -4,7 +4,8 @@ import type { StepDefinition, Template } from '../domain/types';
 import './features.css';
 import { fieldStandard } from '../domain/readings';
 
-export function TemplateEditor({ template, busy, onSave }: { template: Template; busy: boolean; onSave: (template: Template) => Promise<void> }) {
+export function TemplateEditor({ template, busy, onSave }: { template: Template; busy: boolean; onSave: (template: Template, expectedVersion: number) => Promise<number> }) {
+  const [baseVersion, setBaseVersion] = useState(template.version);
   const [draft, setDraft] = useState<Template>(() => ({ ...structuredClone(template), version: template.version + 1 }));
   const [error, setError] = useState('');
   const [saved, setSaved] = useState('');
@@ -25,8 +26,8 @@ export function TemplateEditor({ template, busy, onSave }: { template: Template;
         if (!step.title.trim()) throw new Error(`请填写第 ${i + 1} 步的步骤名称。`);
         if (!Number.isInteger(step.requirements.minPhotos) || step.requirements.minPhotos < 0) throw new Error(`第 ${i + 1} 步的照片数量必须为非负整数。`);
       }
-      const version = Math.max(template.version + 1, draft.version);
-      await onSave({ ...draft, version });
+      const version = await onSave({ ...draft, version: Math.max(baseVersion + 1, draft.version) }, baseVersion);
+      setBaseVersion(version);
       setSaved(`模板已本地保存为 v${version}，只影响后续下发任务。`);
       setDraft(value => ({ ...value, version: version + 1 }));
     } catch (reason) { setError(reason instanceof Error ? reason.message : '模板保存失败，请重试。'); }

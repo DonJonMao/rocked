@@ -244,7 +244,7 @@ internal class PhotoRelay(
                 if (active[id] != binding) return@post
                 if (!valid) {
                     active.remove(id)
-                    status("照片损坏，请重拍")
+                    status("原图缺失或损坏，请核对任务记录")
                     return@post
                 }
                 metadata()

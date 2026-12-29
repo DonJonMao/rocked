@@ -67,6 +67,28 @@ else: sys.exit(1)
         self.assertEqual(hashlib.sha256((expanded / 'photos/4-1.png').read_bytes()).hexdigest(),
                          row['photos'][0]['sha256'])
 
+    def test_legacy_manual_review_is_explicit_and_never_cleans(self):
+        with zipfile.ZipFile(BUNDLE) as z:
+            files = {key: z.read(key) for key in z.namelist()}
+        report = json.loads(files['report.json'])
+        manifest = json.loads(files['manifest.json'])
+        self.invoke(False, options=('--legacy-review',))
+        for extra in ({'recheckOf': report['taskId']}, {'recheckOf': 'x y'}, {'requiredPhotoStepIds': []},
+                      {'requiredPhotoStepIds': None}, {'assignee': None}, {}):
+            with self.subTest(extra=extra):
+                files['report.json'] = json.dumps({**report, 'recheckOf': 'parent', **extra}).encode()
+                manifest['reportSha256'] = hashlib.sha256(files['report.json']).hexdigest()
+                files['manifest.json'] = json.dumps(manifest).encode()
+                with zipfile.ZipFile(self.remote, 'w') as z:
+                    for key, data in files.items():
+                        z.writestr(key, data)
+                self.invoke(False)
+                self.invoke(False, options=('--legacy-review', '--clean'))
+                self.invoke(not extra, options=('--legacy-review',))
+        self.assertEqual(self.remote.read_bytes(), (self.root / NAME).read_bytes())
+        marker = (self.root / NAME).with_suffix('') / '旧版复检-待人工核对.txt'
+        self.assertIn('仅供人工核对', marker.read_text(encoding='utf-8'))
+
     def test_cleanup_requires_full_flag(self):
         self.invoke(False, options=('--c',))
         self.assertFalse((self.root / NAME).exists())

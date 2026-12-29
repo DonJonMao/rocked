@@ -1,11 +1,11 @@
-import { requiredRecheckSteps } from './reinspection';
+import { isActive, recheckPlan } from './reinspection';
 import { minimumPhotos, photoIssue, usablePhoto } from './evidence';
 import { createInitialState } from '../data/seed';
-import type { AppState, AuditEvent, Command, Draft, StepDefinition, StepRecord, Task, Template } from './types';
+import type { AppState, AuditEvent, Command, Draft, EvidencePhoto, StepDefinition, StepRecord, Task, Template } from './types';
 import { allowedResults, allowsStepResult, isInactive, readingErrors, resultLabel } from './readings';
 
 export const isCabinet = (template: Template) => ['template-cabinet-inspection', 'demo-cabinet'].includes(template.id);
-export const isActive = (task: Task) => task.status !== 'completed' && task.status !== 'needs_review';
+export { isActive } from './reinspection';
 
 export function validateTemplate(template: Template): string[] {
   const errors: string[] = [];
@@ -71,6 +71,15 @@ export function validateStep(task: Task, step: StepDefinition, record: StepRecor
   return errors;
 }
 
+/** A failed command can still reveal lost evidence. Publish only the verified rows, never the attempted write. */
+export class EvidenceError extends Error {
+  readonly photos: EvidencePhoto[];
+  constructor(message: string, photos: EvidencePhoto[]) {
+    super(message);
+    this.photos = photos;
+  }
+}
+
 function checkDraft(draft: Draft): void {
   if (draft.confirmed !== undefined && typeof draft.confirmed !== 'boolean') throw new Error('确认标记格式无效');
   if (draft.result !== undefined && !['normal', 'abnormal', 'shutdown', 'standby', 'not_applicable'].includes(draft.result)) throw new Error('检查结果无效，只能选择正常或异常等约定状态');
@@ -90,10 +99,23 @@ function assertCurrent(task: Task, expectedStepId: string): { step: StepDefiniti
 }
 
 /** Pure transition: all guards run before any state is returned for persistence. */
-export function applyCommand(state: AppState, command: Command, now: string = new Date().toISOString()): AppState {
+export function applyCommand(state: AppState, command: Command, now: string = new Date().toISOString(), displayed: AppState = state): AppState {
   if (!command.commandId.trim()) throw new Error('操作缺少唯一编号，请重试');
   if (state.processedCommandIds.includes(command.commandId)) return state;
-  if (command.type === 'reset') return { ...createInitialState(), processedCommandIds: [command.commandId] };
+  if (command.type === 'reset') {
+    if (displayed.processedCommandIds.at(-1) !== state.processedCommandIds.at(-1)) {
+      throw new Error('本地记录已更新，请刷新核对后再重置');
+    }
+    return { ...createInitialState(), processedCommandIds: [command.commandId] };
+  }
+  if (command.type === 'saveTemplate' || command.type === 'dispatch') {
+    const id = command.type === 'saveTemplate' ? command.template.id : command.templateId ?? state.template.id;
+    const seen = displayed.templates.find(t => t.id === id);
+    const saved = state.templates.find(t => t.id === id);
+    if (seen?.version !== saved?.version || (command.expectedVersion !== undefined && command.expectedVersion !== saved?.version)) {
+      throw new Error(`模板已更新至 v${saved?.version}，未覆盖新版本。请保留本页输入，刷新核对后再操作`);
+    }
+  }
   const next: AppState = { ...state, processedCommandIds: [...state.processedCommandIds, command.commandId] };
   if (command.type === 'saveTemplate') {
     const errors = validateTemplate(command.template);
@@ -144,6 +166,11 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
   }
   const previous = state.tasks.find((task) => task.id === command.taskId);
   if (!previous) throw new Error('任务已不存在，采集或操作已取消');
+  const viewed = displayed.tasks.find(item => item.id === command.taskId);
+  if (previous.revision !== viewed?.revision ||
+      (command.expectedRevision !== undefined && command.expectedRevision !== previous.revision)) {
+    throw new Error('本页任务已过期，其他页面已更新记录。本次操作未保存，请保留本页输入，刷新后重新核对');
+  }
   const task: Task = { ...previous, revision: previous.revision + 1, stepRecords: previous.stepRecords.map((record) => ({ ...record, draft: { ...record.draft }, photoIds: [...record.photoIds] })) };
   next.tasks = state.tasks.map((entry) => entry.id === task.id ? task : entry);
   if (command.type === 'start') {
@@ -159,27 +186,33 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
     if (task.status !== 'paused') throw new Error('只有已暂停的任务可以继续');
     task.status = 'running';
     event(task, 'resumed', '继续巡检，恢复原步骤', task.currentStepId);
+  } else if (command.type === 'reinspect') {
+    if (command.confirmed !== true) throw new Error('请再次确认是否保留原单并复检');
+    if (previous.currentStepId !== command.expectedStepId) throw new Error('复检确认已过期');
+    if (previous.status === 'paused' || previous.status === 'assigned') throw new Error('请先恢复原任务');
+    const plan = recheckPlan(state, previous);
+    if (!plan?.steps.length) throw new Error('已提交步骤没有待补拍的照片，请刷新核对');
+    if (state.tasks.some(item => item.id !== task.id && isActive(item))) throw new Error('已有其他未完成的任务');
+    const { templateSnapshot, assetSnapshot } = previous;
+    const assigneeSnapshot = state.assignees.find(person => person.id === command.assigneeId);
+    if (!assigneeSnapshot) throw new Error('请选择本次复检执行人');
+    const replacement = assign({ templateSnapshot, assetSnapshot, assigneeSnapshot,
+      schedule: templateSnapshot.source ? command.schedule : undefined });
+    replacement.reinspectionOf = task.id;
+    replacement.requiredPhotoStepIds = plan.steps;
+    if (isActive(previous)) {
+      task.status = 'needs_review';
+      task.review = { at: now, reason: plan.reason, replacementId: replacement.id };
+      event(task, 'needs_review', `保留原单待复查。\n${plan.reason}`);
+    } else {
+      // A completed snapshot remains immutable. The new task owns the parent link.
+      next.tasks = [...state.tasks];
+    }
+    next.tasks.push(replacement);
+    event(replacement, 'assigned', `复检单已下发（演示）：${assetSnapshot.name} · ${assigneeSnapshot.name}`);
   } else {
     const { step, record, index } = assertCurrent(task, command.expectedStepId);
-    if (command.type === 'reinspect') {
-      if (command.confirmed !== true) throw new Error('请再次确认是否保留原单并复检');
-      if (previous.revision !== command.expectedRevision) throw new Error('复检确认已过期，请刷新并重新核对');
-      const issue = photoIssue(previous, state.photos, 'submitted');
-      if (!issue) throw new Error('已提交步骤的照片完整，无需复检');
-      if (state.tasks.some(item => item.id !== task.id && isActive(item))) throw new Error('已有其他未完成的任务');
-      const { templateSnapshot, assetSnapshot } = previous;
-      const assigneeSnapshot = state.assignees.find(person => person.id === command.assigneeId);
-      if (!assigneeSnapshot) throw new Error('请选择本次复检执行人');
-      const replacement = assign({ templateSnapshot, assetSnapshot, assigneeSnapshot,
-        schedule: templateSnapshot.source ? command.schedule : undefined });
-      replacement.reinspectionOf = task.id;
-      replacement.requiredPhotoStepIds = requiredRecheckSteps(previous, state.photos);
-      task.status = 'needs_review';
-      task.review = { at: now, reason: issue.message, replacementId: replacement.id };
-      next.tasks.push(replacement);
-      event(task, 'needs_review', `保留原单待复查。\n${issue.message}`);
-      event(replacement, 'assigned', `复检单已下发（演示）：${assetSnapshot.name} · ${assigneeSnapshot.name}`);
-    } else if (command.type === 'draft') {
+    if (command.type === 'draft') {
       checkDraft(command.draft);
       record.draft = { ...record.draft, ...command.draft };
     } else if (command.type === 'addPhoto') {
@@ -205,13 +238,13 @@ export function applyCommand(state: AppState, command: Command, now: string = ne
     } else if (command.type === 'complete') {
       if (command.draft) {
         checkDraft(command.draft);
-        record.draft = { ...record.draft, ...command.draft };
+        record.draft = { ...command.draft };
       }
       // On check steps, pressing the explicit completion action is the worker's confirmation.
       if (step.type === 'photo_check') record.draft.confirmed = true;
       const errors = validateStep(task, step, record);
       const issue = photoIssue(task, state.photos, step.type === 'review_submit' ? undefined : { stepId: step.id });
-      if (issue) errors.push(issue.message);
+      if (issue) throw new EvidenceError([...errors, issue.message].join('\n'), state.photos);
       if (errors.length) throw new Error(errors.join('\n'));
       record.status = 'completed';
       record.confirmedAt = now;

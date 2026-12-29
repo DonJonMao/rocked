@@ -220,6 +220,138 @@ class PhonePersistenceTest {
         assertEquals("task-building4-0001", store.loadHistory().single().taskId)
     }
 
+    @Test fun interruptedPreferenceCleanupDoesNotResurrectReturnedTask() = runBlocking {
+        val prefs = app.getSharedPreferences("phone_inspection_task", Context.MODE_PRIVATE)
+        val envelope = File(fixtures, "task-dispatch.example.json").readText()
+        assertTrue(prefs.edit().putString("envelope", envelope).commit())
+        val id = store.load()!!.taskId
+        // Model a crash after the Room commit but before preferences cleanup.
+        assertTrue(prefs.edit().putString("envelope", envelope).commit())
+        assertTrue(store.markStepComplete(id, stepExample("step-asset")).accepted)
+        assertTrue(store.requestReturn(id, "误领").accepted)
+        val reopened = PhoneTaskStore(app, db)
+        assertNull(reopened.load())
+        assertFalse(prefs.contains("envelope"))
+        assertEquals("returned", reopened.loadHistory().single().status)
+        assertEquals(1, reopened.report(id)!!.completedStepCount)
+        assertTrue(reopened.saveDispatch("next", task).accepted)
+    }
+
+    @Test fun originalRepairSurvivesRestartAndOtherActiveTaskWithoutChangingFrozenReport() = runBlocking {
+        val source = File(fixtures, "photo-0001.png")
+        val photo = photoExample().copy(stepId = "second")
+        val id = "repair"
+        val resume = ProtocolEnvelope("task.resume", commandId = ProtocolCommandIds.taskResume(id), taskId = id,
+            sentAt = "2026-12-18T03:01:00+08:00", payload = ProtocolCodec.json(TaskAckPayload(true)))
+        assertTrue(store.saveDispatch(id, task).accepted)
+        assertTrue(store.markStepComplete(id, first).accepted)
+        val stage = source.copyTo(File(app.cacheDir, "copy.png"))
+        assertTrue(store.receivePhoto(id, photo, stage).accepted)
+        assertTrue(store.markStepComplete(id, StepCompletePayload("second", 2, result = "normal", confirmed = true,
+            photoIds = listOf(photo.photoId))).accepted)
+        val original = store.evidence(id, photo)
+        assertTrue(original.delete())
+        assertEquals(photo, store.markStepComplete(id, last).requestOriginal)
+        assertTrue(queue.load().isEmpty())
+        assertTrue(store.receivePhoto(id, photo, source.copyTo(stage)).accepted)
+        assertTrue(store.markStepComplete(id, last).terminal)
+        val frozen = queue.load()
+        assertTrue(store.saveDispatch("next", task).accepted)
+        assertTrue(store.markStepComplete("next", first).accepted)
+        val accepted = mutableListOf<String>()
+        fun inbox() = PhonePhotoInbox(app, PhoneTaskStore(app, db), { task, _, r -> if (r.accepted) accepted += task }, {})
+        for (lost in listOf(true, false)) {
+            if (lost) assertTrue(original.delete()) else original.writeText("damaged")
+            assertFalse(store.reportView(id)!!.canExport)
+            assertNull(store.report(id))
+            assertEquals(photo, store.markStepComplete(id, last).requestOriginal)
+            assertNull(TaskCompletionRecovery.terminalFor(resume, store) { assertTrue(inbox().metadata(id, it)) })
+            assertFalse(store.receivePhoto(id, photo.copy(width = 123), source).accepted)
+            assertFalse(store.receivePhoto(id, photo, stage.apply { writeText("other") }).accepted)
+            if (lost) inbox().file(source) else inbox().stream("inspection-photo:${photo.photoId}", source.readBytes())
+            assertEquals(id, accepted.last())
+            assertArrayEquals(source.readBytes(), original.readBytes())
+            assertTrue(store.reportView(id)!!.canExport)
+            assertEquals(id, TaskCompletionRecovery.terminalFor(resume, store))
+            assertTrue(store.markStepComplete(id, last).terminal)
+            assertEquals(frozen, queue.load())
+            assertEquals("next", store.load()!!.taskId)
+            assertTrue(store.load()!!.photoIds.isEmpty())
+        }
+    }
+
+    @Test fun lostOriginalCanLaunchSeparateReinspectionWithFreshAssignmentAndRequiredPhoto() = runBlocking {
+        val id = "prior"
+        val source = File(fixtures, "photo-0001.png")
+        val photo = photoExample().copy(stepId = "second")
+        assertTrue(store.saveDispatch(id, task).accepted)
+        assertTrue(store.markStepComplete(id, first).accepted)
+        assertTrue(store.receivePhoto(id, photo, source.copyTo(File(app.cacheDir, "prior.png"))).accepted)
+        assertTrue(store.markStepComplete(id, StepCompletePayload("second", 2, result = "normal", confirmed = true,
+            photoIds = listOf(photo.photoId))).accepted)
+        assertTrue(store.markStepComplete(id, last).terminal)
+        val frozen = queue.load().single()
+        assertTrue(store.evidence(id, photo).delete())
+        val view = store.reportView(id)!!
+        assertTrue(view.canRecheck)
+        val assignee = InspectionAssignee("op2", "复检员")
+        val schedule = InspectionSchedule("2026-12-27", "18:00", "夜班")
+        val retry = view.recheck(assignee, schedule)
+        assertEquals(id, retry.recheckOf)
+        assertEquals(listOf("second"), retry.requiredPhotoStepIds)
+        assertEquals(assignee, retry.assignee)
+        assertEquals(schedule, retry.schedule)
+        assertTrue(store.saveDispatch("external", retry).accepted)
+        assertNull(store.replacementOnGlasses(id))
+        assertTrue(store.requestReturn("external", "取消").accepted)
+        assertFalse(store.saveLocalRecheck("changed", retry.copy(recheckOf = "unknown")).accepted)
+        assertTrue(store.saveLocalRecheck("next", retry).accepted)
+        assertEquals("next", PhoneTaskStore(app, db).replacementOnGlasses(id))
+        assertNull(store.replacementOnGlasses("other"))
+        assertFalse(store.load()!!.serverIssued)
+        assertTrue(store.markStepComplete("next", first).accepted)
+        assertFalse(store.markStepComplete("next", StepCompletePayload("second", 2, result = "normal", confirmed = true)).accepted)
+        assertEquals(frozen, queue.load().single())
+        val replacement = photo.copy(photoId = "replacement")
+        val staged = source.copyTo(File(app.cacheDir, "replacement.png"))
+        assertTrue(store.receivePhoto("next", replacement, staged).accepted)
+        assertTrue(store.markStepComplete("next", StepCompletePayload("second", 2, result = "normal", confirmed = true,
+            photoIds = listOf(replacement.photoId))).accepted)
+        assertTrue(store.markStepComplete("next", last).terminal)
+        assertFalse(store.reportView(id)!!.canExport)
+        assertFalse(store.reportView(id)!!.canRecheck)
+        assertFalse(store.saveLocalRecheck("stale-preview", retry).accepted)
+        assertTrue(store.evidence("next", replacement).delete())
+        assertTrue(store.reportView(id)!!.canRecheck)
+    }
+
+    @Test fun duplicateAfterAckAndAbandonedPartsCannotFillNextTasksInbox() = runBlocking {
+        val source = File(fixtures, "photo-0001.png")
+        val photo = photoExample().copy(stepId = "second")
+        val accepted = mutableListOf<String>()
+        fun inbox() = PhonePhotoInbox(app, store, { id, _, r -> if (r.accepted) accepted += id }, {})
+        val directory = File(app.filesDir, "incoming-evidence")
+        assertTrue(store.saveDispatch("old", task).accepted)
+        assertTrue(store.markStepComplete("old", first).accepted)
+        inbox().metadata("old", photo)
+        inbox().file(source)
+        inbox().file(source)
+        inbox().stream("inspection-photo:${photo.photoId}", source.readBytes())
+        assertEquals(listOf("old"), accepted)
+        assertTrue(directory.listFiles().orEmpty().isEmpty())
+        inbox().stream("inspection-photo:abandoned", source.readBytes())
+        File(directory, java.util.UUID.randomUUID().toString()).writeText("orphan")
+        assertEquals(2, directory.listFiles()!!.size)
+        assertTrue(store.requestReturn("old", "误领").accepted)
+        assertTrue(store.saveDispatch("new", task).accepted)
+        assertTrue(store.markStepComplete("new", first).accepted)
+        inbox().metadata("new", photo)
+        assertTrue(directory.listFiles().orEmpty().isEmpty())
+        assertEquals(listOf("old"), accepted)
+        inbox().file(source)
+        assertEquals(listOf("old", "new"), accepted)
+    }
+
     @Test fun photoTransactionFailureCanRetryOriginalStreamAndRecoverAck() = runBlocking {
         val bytes = File(fixtures, "photo-0001.png").readBytes()
         val photo = photoExample().copy(stepId = "second")

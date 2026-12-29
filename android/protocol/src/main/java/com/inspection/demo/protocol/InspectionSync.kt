@@ -19,6 +19,7 @@ data class InspectionSyncEntry(
         const val STATE_PENDING = "pending"
         const val STATE_SENDING = "sending"
         const val STATE_FAILED = "failed"
+        const val STATE_RETURNED = "returned"
         const val STATE_REJECTED = "rejected"
         const val STATE_SUCCEEDED = "succeeded"
     }
@@ -34,7 +35,9 @@ object InspectionSyncQueue {
     private const val MAX_BACKOFF_MS = 6L * 60L * 60L * 1000L
     private const val SENDING_TIMEOUT_MS = 5L * 60L * 1000L
 
-    private val terminal = setOf(InspectionSyncEntry.STATE_REJECTED, InspectionSyncEntry.STATE_SUCCEEDED)
+    private val terminal = setOf(
+        InspectionSyncEntry.STATE_REJECTED, InspectionSyncEntry.STATE_SUCCEEDED, InspectionSyncEntry.STATE_RETURNED,
+    )
 
     fun enqueue(
         entries: List<InspectionSyncEntry>,

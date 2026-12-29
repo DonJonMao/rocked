@@ -1,5 +1,5 @@
 import type { AppState, InspectionSchedule, Task } from '../domain/types';
-import { requiredRecheckSteps } from '../domain/reinspection';
+import { recheckPlan } from '../domain/reinspection';
 import { Modal } from './Modal';
 
 export function localDate() {
@@ -18,7 +18,7 @@ interface Props {
 
 export function RecheckDialog({ task, state, reason, busy, onClose, onConfirm }: Props) {
   const template = task.templateSnapshot;
-  const required = requiredRecheckSteps(task, state.photos);
+  const required = recheckPlan(state, task)?.steps ?? [];
   return <Modal title="确认复检" onClose={onClose}>
     <form onSubmit={event => {
       event.preventDefault();
@@ -34,7 +34,7 @@ export function RecheckDialog({ task, state, reason, busy, onClose, onConfirm }:
       <div className="reset-explanation">
         <h3>{task.assetSnapshot.name} · {task.assetSnapshot.code}</h3>
         <p>{reason}</p>
-        <p>原单只读保留，标为待复查。请重新核对设备和填写结果。</p>
+        <p>原单只读保留，历史完成记录不变。请重新核对设备和填写结果。</p>
         <p>必须补拍的步骤为 {template.steps.filter(step => required.includes(step.id)).map(step => step.title).join('、')}。</p>
       </div>
       <div className="schedule-grid">
@@ -56,7 +56,7 @@ export function RecheckDialog({ task, state, reason, busy, onClose, onConfirm }:
       </div>
       <div className="dialog-actions">
         <button type="button" onClick={onClose}>取消</button>
-        <button className="primary" type="submit" disabled={busy}>确认创建复检单</button>
+        <button className="primary" type="submit" disabled={busy || !required.length}>确认创建复检单</button>
       </div>
     </form>
   </Modal>;

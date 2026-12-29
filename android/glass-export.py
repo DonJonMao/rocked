@@ -127,18 +127,28 @@ def check_assignment(report):
           (template.get('source') or {}).get('page') == 1), '值班工程师信息无效')
 
 
-def check_report(report):
+LEGACY_NOTICE = '旧版复检缺少补拍清单，仅供人工核对。请对照原单逐项确认，保留眼镜上的原件。'
+
+
+def check_report(report, *, legacy_review=False):
     check_assignment(report)
     rows = report['steps']
     check(report['status'] == 'completed' and len(rows) ==
           report['totalStepCount'] == report['completedStepCount'] >= 3, '报告尚未完成')
+    legacy = 'recheckOf' in report and 'requiredPhotoStepIds' not in report
+    if legacy_review:
+        check(legacy, '人工核对仅适用于缺少补拍清单的旧版复检包')
     if 'recheckOf' in report or 'requiredPhotoStepIds' in report:
         source, targets = report.get('recheckOf'), report.get('requiredPhotoStepIds')
-        check(isinstance(source, str) and source.strip() and source != report['taskId'], '原单编号无效')
-        check(isinstance(targets, list) and targets and all(isinstance(t, str) and t.strip() for t in targets)
-              and len(set(targets)) == len(targets), '缺少有效的复检补拍清单，请人工核对旧记录')
+        check(isinstance(source, str) and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,127}', source)
+              and source != report['taskId'], '原单编号无效')
         captured = {r['step']['id'] for r in rows if r['photos']}
-        check(set(targets) <= captured, '原单缺图项未补拍')
+        if legacy_review:
+            check(captured, '旧版复检没有补拍照片，请重新复检')
+        else:
+            check(isinstance(targets, list) and targets and all(isinstance(t, str) and t.strip() for t in targets)
+                  and len(set(targets)) == len(targets), '缺少有效的复检补拍清单，请人工核对旧记录')
+            check(set(targets) <= captured, '原单缺图项未补拍')
     check(rows[0]['step']['type'] == 'asset_check' and rows[-1]['step']['type'] == 'review_submit' and
           all(r['step']['type'] == 'photo_check' for r in rows[1:-1]), '报告步骤类型或顺序错误')
     first, last = rows[0]['completion'], rows[-1]['completion']
@@ -166,7 +176,7 @@ def check_report(report):
             check(report[key] == results.count(result), '报告各状态汇总不符')
 
 
-def verify(path, directory=None):
+def verify(path, directory=None, *, legacy_review=False):
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
         check(len(names) == len(z.infolist()) and len(names) <= 2048, '重复或过多的文件')
@@ -175,7 +185,7 @@ def verify(path, directory=None):
         data = z.read('report.json')
         report = json.loads(data)
         check(sha(data) == manifest['reportSha256'] and manifest['taskId'] == report['taskId'], '报告摘要或任务编号不符')
-        check_report(report)
+        check_report(report, legacy_review=legacy_review)
         dimensions = {}
         expected = []
         ids, steps = set(), set()
@@ -215,10 +225,17 @@ def verify(path, directory=None):
                     properties = dict(re.findall(rb'pixel(Width|Height): ([1-9]\d*)', sips.stdout))
                     size = tuple(int(properties.get(key, 0)) for key in (b'Width', b'Height'))
                     check(sips.returncode == 0 and size == dimensions[name], 'Mac 无法打开照片或成片尺寸不符')
+    if legacy_review:
+        if directory:
+            (directory / '旧版复检-待人工核对.txt').write_text(LEGACY_NOTICE + '\n', encoding='utf-8')
+        print(f'{LEGACY_NOTICE} ZIP SHA-256 {file_sha(path)}')
+        return
     print(f'已验证 {len(steps)} 个步骤、{len(ids)} 张照片。ZIP SHA-256 {file_sha(path)}')
 
 
 def pull(args):
+    legacy = getattr(args, 'legacy_review', False)
+    check(not (args.clean and legacy), '人工核对时禁止清理原件')
     check(re.fullmatch('Glass3-[a-f0-9]{12}\\.zip', args.name), '请输入眼镜显示的完整导出文件名')
     remote = '/sdcard/Download/Glass3/' + args.name
     sdk = os.getenv('ANDROID_HOME') or os.getenv('ANDROID_SDK_ROOT') or str(Path.home() / 'Library/Android/sdk')
@@ -240,7 +257,7 @@ def pull(args):
         call('pull', remote, str(path))
         digest = file_sha(path)
         check(call('shell', 'sha256sum', remote).split()[0] == digest, 'USB 副本摘要不符')
-        verify(path, Path(tmp) / 'verified')
+        verify(path, Path(tmp) / 'verified', legacy_review=legacy)
         os.link(path, dest)
         (Path(tmp) / 'verified').rename(unpacked)
     if args.clean:
@@ -256,13 +273,16 @@ if __name__ == '__main__':
     get = commands.add_parser('pull', allow_abbrev=False)
     get.add_argument('--glass', required=True)
     get.add_argument('--name', required=True)
-    get.add_argument('--clean', action='store_true', help='核验成功后只移除所选临时导出件')
-    local = commands.add_parser('verify')
+    mode = get.add_mutually_exclusive_group()
+    mode.add_argument('--clean', action='store_true', help='核验成功后只移除所选临时导出件')
+    local = commands.add_parser('verify', allow_abbrev=False)
+    for sub in (mode, local):
+        sub.add_argument('--legacy-review', action='store_true', help=LEGACY_NOTICE)
     local.add_argument('zip', type=Path)
     args = parser.parse_args()
     try:
         if args.operation == 'verify':
-            verify(args.zip)
+            verify(args.zip, legacy_review=args.legacy_review)
         else:
             pull(args)
     except (ValueError, KeyError, TypeError, IndexError, OSError, RuntimeError, zipfile.BadZipFile,

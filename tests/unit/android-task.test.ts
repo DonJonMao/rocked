@@ -67,6 +67,10 @@ it('refuses historical dispatch and invalid reinspection links rather than silen
   }).tasks;
   expect(() => toAndroidTaskDispatch({ ...task, status: 'completed' })).toThrow('历史任务');
   const valid = { ...task, reinspectionOf: 'task-origin', requiredPhotoStepIds: [task.templateSnapshot.steps[1].id] };
+  expect(toAndroidTaskDispatch(task).version).toBe(1);
+  expect(toAndroidTaskDispatch(valid)).toMatchObject({
+    version: 2, payload: { recheckOf: 'task-origin', requiredPhotoStepIds: valid.requiredPhotoStepIds },
+  });
   for (const bad of [{ reinspectionOf: task.id }, { reinspectionOf: '' }, { requiredPhotoStepIds: [] },
     { requiredPhotoStepIds: ['unknown'] }, { requiredPhotoStepIds: undefined }, { reinspectionOf: undefined },
     { requiredPhotoStepIds: [...valid.requiredPhotoStepIds, ...valid.requiredPhotoStepIds] }]) {

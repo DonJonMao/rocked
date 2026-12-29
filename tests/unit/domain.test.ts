@@ -447,3 +447,55 @@ it('clearly distinguishes all-exempt and partially inspected checks in exported 
   expect(report('normal')).toMatchObject({ coverage: { exempt: 8, checked: 1 }, conclusion: '已检项未发现异常' });
   expect(report('abnormal').conclusion).toBe('发现异常');
 });
+
+it('commits the confirmation shown in this form without merging a previously checked draft', () => {
+  const review = finishCheck(finishCheck(finishCheck(photoStep())));
+  const saved = run(review, { type: 'draft', ...current(review), draft: { confirmed: true } });
+  expect(() => run(saved, { type: 'complete', ...current(saved), draft: {} })).toThrow('请勾选');
+  expect(taskOf(saved).status).toBe('running');
+});
+
+it('keeps completed originals immutable and permits only new evidence gaps after linked repairs', () => {
+  let state = finishTask(photoStep());
+  const original = taskOf(state);
+  const repair = (state: AppState) => run(state, { type: 'reinspect', taskId: original.id, expectedStepId: original.currentStepId,
+    expectedRevision: original.revision, confirmed: true, assigneeId: 'worker-li' });
+  state.photos = state.photos.filter(item => item.stepId !== original.stepRecords[1].stepId);
+  const opened = repair(state);
+  expect(opened.tasks[0]).toBe(original);
+  expect(taskOf(opened).requiredPhotoStepIds).toEqual([original.stepRecords[1].stepId]);
+  expect(() => repair(opened)).toThrow('已有其他未完成');
+  const started = run(opened, { type: 'start', taskId: taskOf(opened).id });
+  state = finishTask(run(started, { type: 'complete', ...current(started), draft: { assetCode: 'ASSET-A03', confirmed: true } }));
+  expect(() => repair(state)).toThrow('没有待补拍');
+  state.photos = state.photos.filter(item => item.taskId !== original.id || item.stepId !== original.stepRecords[2].stepId);
+  const again = repair(state);
+  expect(taskOf(again).requiredPhotoStepIds).toEqual([original.stepRecords[2].stepId]);
+  expect(again.tasks[0]).toBe(original);
+});
+
+it('flags a completed build 4 recheck with no evidence and permits a traceable replacement', () => {
+  const schedule = { date: '2026-12-19', time: '03:00', shift: '夜班' as const };
+  const start = (state: AppState) => {
+    const active = run(state, { type: 'start', taskId: taskOf(state).id });
+    return run(active, { type: 'complete', ...current(active), draft: { assetCode: taskOf(active).assetSnapshot.code, confirmed: true } });
+  };
+  const repair = (state: AppState) => run(state, { type: 'reinspect', ...current(state), assigneeId: 'worker-li',
+    expectedRevision: taskOf(state).revision, confirmed: true, schedule });
+  const standby = (state: AppState) => run(state, { type: 'complete', ...current(state), draft: { result: 'standby', note: '备用' } });
+  const issued = run(createInitialState(), { type: 'dispatch', templateId: 'chiller', assetId: 'chiller-1', assigneeId: 'worker-li', schedule });
+  const broken = standby(addPhoto(standby(standby(start(issued)))));
+  const recheck = repair({ ...broken, photos: [] });
+  // Build 4 did not persist a checklist and allowed completion with no photographs.
+  delete taskOf(recheck).requiredPhotoStepIds;
+  let old = start(recheck);
+  for (let i = 1; i < taskOf(old).stepRecords.length - 1; i++) old = standby(old);
+  old = run(old, { type: 'complete', ...current(old), draft: { confirmed: true } });
+  const history = taskOf(old);
+  expect(migrateCatalog(old)).toBe(old);
+  expect(() => exportRecord(old, history)).toThrow('旧版复检缺少补拍清单');
+  const linked = repair(old);
+  expect(linked.tasks[1]).toBe(history);
+  expect(taskOf(linked)).toMatchObject({ reinspectionOf: history.id, requiredPhotoStepIds: ['chiller-03'] });
+  expect(() => standby(standby(standby(start(linked))))).toThrow('至少 1 张照片');
+});

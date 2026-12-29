@@ -120,27 +120,100 @@ class GlassRecoveryTest {
         assertEquals(external.requiredPhotoStepIds, report?.requiredPhotoStepIds)
     }
 
+    private fun complete(before: Job, picture: Boolean): Job {
+        val current = checkNotNull(before.current)
+        val draft = when (current.type) {
+            "asset_check" -> Draft(assetCode = before.task.asset.code, confirmed = true)
+            "review_submit" -> Draft(confirmed = true)
+            else -> Draft(result = "standby", note = "备用机未启动")
+        }
+        var entered = db.save(before, before.copy(draft = draft))
+        if (picture) {
+            val capture = uuid()
+            val key = "photo-$capture"
+            val taking = db.save(entered, entered.copy(capture = capture))
+            val file = png().copyTo(File(app.filesDir, "photos/$key.jpg"))
+            val meta = EvidenceArchive.describe(file, key, current.id)
+            entered = db.save(taking, taking.copy(capture = null, photos = taking.photos + (key to meta)))
+        }
+        return db.save(entered, entered.send())
+    }
+
+    @Test fun laterLossRequiresOnlyTheStepsWithoutVerifiedReinspectionPhotos() {
+        val catalog = Building4Catalog(app.assets.open("building4-catalog.json").bufferedReader())
+        val schedule = InspectionSchedule("2026-12-18", "03:00", "夜班")
+        val operator = catalog.listAssignees().last()
+        val task = catalog.loadTask("chiller", taskId = "A", schedule = schedule)
+        fun finish(start: Job, targets: Set<String>): Job {
+            var current = db.save(null, start)
+            while (current.active) current = complete(current, current.current?.id in targets)
+            return current
+        }
+        fun remove(job: Job, step: String) {
+            val meta = job.photos.values.single { it.stepId == step }
+            assertTrue(db.photo(meta).delete())
+        }
+        val first = "chiller-03"
+        val second = "chiller-04"
+        val a = finish(Job("A", task, true), setOf(first, second))
+        remove(a, first)
+        assertEquals(setOf(first), db.recheckSteps(a))
+        val b = finish(a.recheck(operator, schedule, "B", db.recheckSteps(a)), setOf(first))
+        assertTrue(db.recheckSteps(a).isEmpty())
+        remove(a, second)
+        assertEquals(setOf(second), db.recheckSteps(a))
+        val proposal = a.recheck(operator, schedule, "C", db.recheckSteps(a))
+        val backup = db.photo(b.photos.values.single()).readBytes()
+        remove(b, first)
+        assertEquals(setOf(first, second), db.recheckSteps(a))
+        assertThrows(IllegalArgumentException::class.java) { db.save(null, proposal) }
+        db.photo(b.photos.values.single()).writeBytes(backup)
+        assertEquals(listOf(second), finish(proposal, setOf(second)).task.requiredPhotoStepIds)
+        remove(b, first)
+        assertEquals(setOf(first), db.recheckSteps(a))
+        finish(b.recheck(operator, schedule, "D", db.recheckSteps(b)), setOf(first))
+        assertTrue(db.recheckSteps(a).isEmpty())
+        assertEquals(a, db.load().single { it.id == a.id })
+    }
+
+    @Test fun phoneDecisionClosesTaskInEitherOrderEvenIfLocalPhotoIsLostAfterSubmission() {
+        for (terminalFirst in listOf(true, false)) {
+            val meta = photo()
+            val draft = ready.copy(id = "phone-$terminalFirst").send().yes()
+                .copy(draft = reading("890"), photos = mapOf(meta.photoId to meta))
+            val request = PhotoAckPayload(meta.photoId, false, retryable = true, requestOriginal = true)
+            assertNull(draft.originalForRetry(draft.id, request))
+            val final = draft.send().yes().copy(draft = Draft(confirmed = true))
+            val pending = db.save(null, final.send())
+            assertEquals(meta, pending.originalForRetry(pending.id, request))
+            assertNull(pending.originalForRetry("other", request))
+            assertNull(pending.originalForRetry(pending.id, request.copy(photoId = "other")))
+            assertNull(pending.originalForRetry(pending.id, request.copy(requestOriginal = false)))
+            assertNull(pending.copy(local = true).originalForRetry(pending.id, request))
+            val changed = final.send()
+            assertThrows(IllegalArgumentException::class.java) { db.save(pending, changed.copy(serial = pending.serial)) }
+            assertThrows(IllegalArgumentException::class.java) { db.save(pending, changed.yes().copy(serial = pending.serial)) }
+            val half = db.save(pending, if (terminalFirst) pending.receiveTerminal() else pending.yes())
+            assertEquals(meta, half.originalForRetry(half.id, request))
+            assertTrue(db.photo(meta).delete())
+            val done = db.save(half, if (terminalFirst) half.yes() else half.receiveTerminal())
+            assertEquals("completed", done.report?.status)
+            assertFalse(done.active)
+            assertEquals(setOf(meta.photoId), done.missingOnReceipt)
+            assertEquals(done, db.load().single { it.id == done.id })
+            assertNull(done.originalForRetry(done.id, request))
+            assertThrows(IllegalStateException::class.java) {
+                EvidenceArchive.write(done.report!!, java.io.ByteArrayOutputStream(), db::photo)
+            }
+        }
+    }
+
     @Test fun secondReinspectionInheritsEveryOutstandingStepAndKeepsActualCrew() {
         val catalog = Building4Catalog(app.assets.open("building4-catalog.json").bufferedReader())
         val old = InspectionSchedule("2026-12-18", "03:00", "夜班", "原值班员")
         val fresh = InspectionSchedule("2026-12-19", "09:30", "白班")
         val operator = catalog.listAssignees().last()
         val first = catalog.loadTask("chiller", taskId = "A", schedule = old)
-        fun complete(before: Job, picture: Boolean): Job {
-            val current = checkNotNull(before.current)
-            val draft = if (current.type == "asset_check") Draft(assetCode = before.task.asset.code, confirmed = true)
-                else Draft(result = "standby", note = "备用机未启动")
-            var entered = db.save(before, before.copy(draft = draft))
-            if (picture) {
-                val capture = uuid()
-                val key = "photo-$capture"
-                val taking = db.save(entered, entered.copy(capture = capture))
-                val file = png().copyTo(File(app.filesDir, "photos/$key.jpg"))
-                val meta = EvidenceArchive.describe(file, key, current.id)
-                entered = db.save(taking, taking.copy(capture = null, photos = taking.photos + (key to meta)))
-            }
-            return db.save(entered, entered.send())
-        }
         fun lose(job: Job, step: String): Job {
             val meta = job.photos.values.single { it.stepId == step }
             assertTrue(db.photo(meta).delete())
@@ -297,6 +370,30 @@ class GlassRecoveryTest {
         assertThrows(IllegalArgumentException::class.java) { EvidenceArchive.describe(file, "id", "step") }
         java.io.RandomAccessFile(file, "rw").use { it.setLength(PhotoIntegrity.maxBytes + 1) }
         assertThrows(IllegalArgumentException::class.java) { EvidenceArchive.describe(file, "id", "step") }
+    }
+
+    @Test fun buttonClicksNeedAnUninterruptedPressWhenRawEdgesAreAvailable() {
+        val actions = mutableListOf<Int>()
+        var binding = 1L
+        val keys = TempleKeys({ binding }) { actions += it }
+        assertTrue(keys.buttonClick(false)) // CLICK-only firmware
+        keys.buttonDown()
+        keys.buttonLong()
+        keys.buttonUp()
+        assertFalse(keys.buttonClick(false))
+        keys.buttonDown()
+        binding++
+        keys.buttonUp()
+        assertFalse(keys.buttonClick(false))
+        keys.buttonDown()
+        keys.cancelPress()
+        keys.buttonUp()
+        assertFalse(keys.buttonClick(true))
+        keys.buttonDown()
+        keys.buttonUp()
+        assertTrue(keys.buttonClick(true))
+        assertFalse(keys.buttonClick(true))
+        assertEquals(listOf(0, 2), actions)
     }
 
     @Test fun dualChannelAndCrossPageKeyUpAreSuppressedWithoutDelayingSwipe() {

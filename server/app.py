@@ -449,6 +449,8 @@ def create_app(settings: Settings | None = None):
     @app.get("/api/inspection/reports/{task_id}")
     def report_detail(task_id: str, actor=Depends(principal)):
         with db() as conn:
+            # Bind state, missing photos and audit history to one committed snapshot.
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             row = owned_report(conn, task_id, actor)
             return {**receipt(conn, task_id), "report": row["payload"], "events": conn.execute("SELECT action,occurred_at FROM audit_events WHERE task_id=%s ORDER BY id", (task_id,)).fetchall()}
 

@@ -89,6 +89,62 @@ try {
   assert.deepEqual(dialogs, ['prompt', 'confirm']);
   assert((await wrongTask.innerText()).includes('选错设备'));
   assert.equal((await context.request.get(`${base}/tasks/next`, {headers: device})).status(), 204);
+  // Simulate a committed dispatch whose HTTP response never reaches the page.
+  await page.locator('#template').selectOption('template-cabinet-inspection');
+  await page.locator('#custom-slot').fill('21:30');
+  await page.locator('#shift').selectOption('夜班');
+  await page.locator('#assignee').fill('丢回执模拟-' + crypto.randomUUID());
+  const dropDispatchResponse = async () => {
+    let id;
+    const intercept = async route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      const result = await route.fetch();
+      assert.equal(result.status(), 201);
+      id = route.request().postDataJSON().taskId;
+      await route.abort('failed');
+    };
+    await page.route('**/api/inspection/tasks', intercept);
+    await page.locator('#dispatch-submit').click();
+    await page.locator('#notice').filter({hasText: /Failed to fetch|NetworkError/}).waitFor();
+    await page.unroute('**/api/inspection/tasks', intercept);
+    assert(id);
+    return id;
+  };
+  const lostId = await dropDispatchResponse();
+  assert.equal((await context.request.post(`${base}/tasks/${lostId}/ack`, {headers: device})).status(), 200);
+  assert.equal((await context.request.post(`${base}/tasks/${lostId}/return`, {
+    headers: device, data: {reason: '选错终端'}
+  })).status(), 200);
+  await page.locator('#refresh').click();
+  await page.locator('#tasks tr').filter({hasText: lostId}).filter({hasText: '已退回'}).waitFor();
+  await page.locator('#assignee').fill('重派模拟-' + crypto.randomUUID());
+  const retriedId = await dropDispatchResponse();
+  assert.notEqual(retriedId, lostId);
+  await page.locator('#dispatch-submit').click();
+  await page.locator('#notice').filter({hasText: '任务已保存到服务器'}).waitFor();
+  const next = await (await context.request.get(`${base}/tasks/next`, {headers: device})).json();
+  assert.equal(next.taskId, retriedId);
+  assert.equal((await context.request.post(`${base}/tasks/${next.taskId}/ack`, {headers: device})).status(), 200);
+
+  // A returned partial report must change in the open view and its exported history.
+  const partial = { ...report, taskId: next.taskId, assignee: next.payload.assignee, schedule: next.payload.schedule };
+  const response = await context.request.post(`${base}/reports`, {
+    headers: {...device, 'Idempotency-Key': next.taskId}, data: partial
+  });
+  assert.equal(response.status(), 201, await response.text());
+  await page.locator('#refresh').click();
+  await page.locator('#reports tr').filter({hasText: next.taskId}).getByRole('button', {name: '查看报告'}).click();
+  await page.locator('#report-content').filter({hasText: '等待照片'}).waitFor();
+  await page.locator('#tasks tr').filter({hasText: next.taskId}).getByRole('button', {name: '退回任务'}).click();
+  await page.locator('#report-content').filter({hasText: '已退回 · 未归档'}).waitFor();
+  const returnedDownload = page.waitForEvent('download');
+  await page.locator('#export-report').click();
+  const file = await returnedDownload;
+  assert.equal(file.suggestedFilename(), `${next.taskId}.json`);
+  const exported = JSON.parse(await fs.readFile(await file.path(), 'utf8'));
+  assert.equal(exported.state, 'returned');
+  assert(exported.events.some(event => event.action === 'task.returned'));
+  assert(await page.locator('#print-report').isDisabled());
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ console: 'passed', taskId: task.taskId, photos: 3, viewports: 3, reload: 'passed', pageErrors: 0 }));
 } finally { await browser.close(); }

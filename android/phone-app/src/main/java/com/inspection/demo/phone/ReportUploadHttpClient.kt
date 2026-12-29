@@ -15,7 +15,7 @@ import java.nio.charset.StandardCharsets
 internal sealed interface ReportUploadResult {
     data object Success : ReportUploadResult
     data class Retry(val reason: String) : ReportUploadResult
-    data class PermanentFailure(val reason: String) : ReportUploadResult
+    data class PermanentFailure(val reason: String, val httpStatus: Int? = null) : ReportUploadResult
 }
 
 /**
@@ -77,7 +77,7 @@ internal object ReportUploadHttpClient {
                         } else {
                             "HTTP $status"
                         }
-                        ReportUploadResult.PermanentFailure(message)
+                        ReportUploadResult.PermanentFailure(message, status)
                     }
                 }
             } finally {

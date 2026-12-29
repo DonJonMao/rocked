@@ -68,8 +68,8 @@ describe('reusable inspection components', () => {
 
   it('rejects empty template fields and preserves fixed endpoint order when reordering', async () => {
     const template = createInitialState().template;
-    const onSave = vi.fn().mockResolvedValue(undefined);
-    render(<TemplateEditor template={template} busy={false} onSave={onSave}/>);
+    const onSave = vi.fn().mockResolvedValue(3);
+    const { rerender } = render(<TemplateEditor template={template} busy={false} onSave={onSave}/>);
     fireEvent.change(screen.getByLabelText('模板名称'), { target: { value: '' } });
     fireEvent.click(screen.getByRole('button', { name: '保存模板' }));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('请填写模板名称'));
@@ -77,8 +77,12 @@ describe('reusable inspection components', () => {
     fireEvent.change(screen.getByLabelText('模板名称'), { target: { value: '新巡检模板' } });
     fireEvent.click(screen.getByRole('button', { name: '上移第 3 步' }));
     fireEvent.click(screen.getByRole('button', { name: '新增检查项' }));
+    // A later snapshot cannot silently rebase an open, edited draft.
+    rerender(<TemplateEditor template={{ ...template, version: 2 }} busy={false} onSave={onSave}/>);
     fireEvent.click(screen.getByRole('button', { name: '保存模板' }));
     await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    expect(onSave.mock.calls[0][1]).toBe(1);
+    expect(await screen.findByText('模板已本地保存为 v3，只影响后续下发任务。')).toBeInTheDocument();
     const saved = onSave.mock.calls[0][0];
     expect(saved.steps[0].id).toBe('verify-asset');
     expect(saved.steps[1].id).toBe('check-indicators');
@@ -153,7 +157,7 @@ describe('reusable inspection components', () => {
     task.stepRecords[1].draft = { result: 'normal', note: '已归档的原任务记录' };
     template.steps[1].title = '修改后的新任务检查项';
     template.version = 2;
-    vi.spyOn(InspectionContext, 'useInspection').mockReturnValue({ state, pending: 0, execute: vi.fn() });
+    vi.spyOn(InspectionContext, 'useInspection').mockReturnValue({ state, pending: 0, refreshPhotos: vi.fn(), execute: vi.fn() });
 
     render(<App/>);
     // A fresh page starts the dispatch form on the cabinet template while showing the latest task.
@@ -196,7 +200,7 @@ it('never displays or counts an unlinked photo as evidence in the workbench or s
   task.stepRecords.forEach(record => { record.status = 'completed'; });
   task.stepRecords[1].photoIds = ['missing'];
   state.photos = [photo];
-  vi.spyOn(InspectionContext, 'useInspection').mockReturnValue({ state, pending: 0, execute: vi.fn() });
+  vi.spyOn(InspectionContext, 'useInspection').mockReturnValue({ state, pending: 0, refreshPhotos: vi.fn(), execute: vi.fn() });
   render(<App/>);
   expect(screen.queryByRole('img')).not.toBeInTheDocument();
   expect(screen.getByTestId('photo-count')).toHaveTextContent('0');

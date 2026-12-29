@@ -72,6 +72,24 @@ class InspectionSyncWorker(
                     return Result.retry()
                 }
                 is ReportUploadResult.PermanentFailure -> {
+                    // A 409 can mean a conflicting report OR a remote return racing completion.
+                    // Confirm against the issuing service before changing local history.
+                    if (result.httpStatus == 409) {
+                        val status = if (sessionActive()) {
+                            InspectionServerClient.taskStatus(endpoint, token, entry.taskId)
+                        } else null
+                        if (status == null || !sessionActive() || status.exceptionOrNull() is java.io.IOException) {
+                            store.markFailed(entry.reportId, "待核对原任务状态", started)
+                            return Result.retry()
+                        }
+                        val returned = status.getOrNull()?.returned
+                        if (returned != null) {
+                            val confirmed = PhoneTaskStore(applicationContext, db)
+                                .confirmServerReturn(returned, endpoint, started)
+                            if (!confirmed.accepted) return Result.retry()
+                            continue
+                        }
+                    }
                     if (!store.markRejected(entry.reportId, result.reason, started)) return Result.retry()
                 }
             }

@@ -2,6 +2,7 @@ package com.inspection.demo.phone
 
 import android.content.Context
 import com.google.gson.Gson
+import com.inspection.demo.protocol.EvidenceArchive
 import com.inspection.demo.protocol.PhotoIntegrity
 import com.inspection.demo.protocol.PhotoUploadPayload
 import kotlinx.coroutines.Dispatchers
@@ -10,8 +11,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
-import java.security.MessageDigest
 import java.util.UUID
 
 /**
@@ -25,7 +24,7 @@ internal class PhonePhotoInbox(
     private val reply: (String, PhotoUploadPayload, PhoneTaskStore.CompletionResult) -> Unit,
     private val status: (String) -> Unit,
 ) {
-    private data class Pending(val task: String, val photo: PhotoUploadPayload, val at: Long)
+    private data class Pending(val task: String, val photo: PhotoUploadPayload, val at: Long, val repair: Boolean)
     private data class Part(
         val name: String, val id: String?, val sha: String, val size: Long, val at: Long,
         val task: String, val step: String, val quarantined: Boolean = false,
@@ -47,89 +46,102 @@ internal class PhonePhotoInbox(
         return File(directory, part.name)
     }
 
-    private suspend fun serialized(action: suspend () -> Unit) = withContext(Dispatchers.IO) {
+    private suspend fun <T> serialized(action: suspend (PhoneTaskStore.PhotoBinding?) -> T): T = withContext(Dispatchers.IO) {
         lock.withLock {
-            val now = System.currentTimeMillis()
-            val expiry = now - DAY
+            val active = store.photoBinding()
+            val expiry = System.currentTimeMillis() - DAY
             val editor = prefs.edit()
-            val old = parts().filter { !file(it).isFile || it.at < expiry }
-            old.forEach { editor.remove("part-" + it.name) }
-            pending().filter { it.at < expiry }.forEach { editor.remove(key(it)) }
+            val live = pending().filter {
+                val keep = it.at >= expiry && (it.repair || (active?.task == it.task && active.step == it.photo.stepId))
+                if (!keep) editor.remove(key(it))
+                keep
+            }
+            val retained = parts().filter { part ->
+                val current = active?.task == part.task && active.step == part.step
+                val keep = !part.quarantined && part.at >= expiry && file(part).isFile &&
+                    (current || live.any(part::matches))
+                if (!keep) editor.remove("part-" + part.name)
+                keep
+            }.map { it.name }.toSet()
             check(editor.commit())
-            old.forEach { file(it).delete() }
-            action()
+            // Also recover files left between fsync and preference commit after process death.
+            directory.listFiles()?.filter { it.name !in retained && it.isFile }?.forEach { it.delete() }
+            action(active)
         }
     }
 
-    suspend fun metadata(task: String, photo: PhotoUploadPayload) = serialized {
+    /** True only when the verified original still needs to be requested from the glasses. */
+    suspend fun metadata(task: String, photo: PhotoUploadPayload): Boolean = serialized {
         val known = store.receivePhoto(task, photo, null)
-        val meta = Pending(task, photo, System.currentTimeMillis())
+        val meta = Pending(task, photo, System.currentTimeMillis(), known.requestOriginal == photo)
         if (known.accepted || !known.retryable) {
             if (known.accepted) prefs.edit().remove(key(meta)).commit()
             reply(task, photo, known)
-            return@serialized
+            return@serialized false
         }
         if (photo.sizeBytes !in 1..PhotoIntegrity.maxBytes || photo.sha256?.matches(Regex("[A-Fa-f0-9]{64}")) != true) {
             reply(task, photo, PhoneTaskStore.CompletionResult(false, "缺少有效照片大小或摘要，请重拍"))
-            return@serialized
+            return@serialized false
         }
         val list = pending()
         val previous = list.singleOrNull { key(meta) == key(it) }
         if (previous != null && previous.photo != photo) {
             reply(task, photo, PhoneTaskStore.CompletionResult(false, "照片编号冲突，请重拍"))
-            return@serialized
+            return@serialized false
         }
         if ((previous == null && list.size >= MAX_ENTRIES) || !prefs.edit().putString(key(meta), gson.toJson(meta)).commit()) {
             reply(task, photo, PhoneTaskStore.CompletionResult(false, "手机暂存失败，请重试", retryable = true))
-            return@serialized
+            return@serialized false
         }
         reconcile()
+        meta.repair && prefs.contains(key(meta))
     }
 
-    suspend fun stream(tag: String, data: ByteArray) = serialized {
+    suspend fun stream(tag: String, data: ByteArray) = serialized { active ->
         require(tag.startsWith("inspection-photo:") && tag.length in 18..256)
         require(data.size.toLong() in 1..PhotoIntegrity.maxBytes)
-        data.inputStream().use { stage(it, tag.substringAfter(':')) }
+        stage(data, tag.substringAfter(':'), active)
     }
 
-    suspend fun file(source: File) = serialized {
+    suspend fun file(source: File) = serialized { active ->
         require(source.isFile && source.length() in 1..PhotoIntegrity.maxBytes)
-        source.inputStream().use { stage(it, null) }
+        stage(source.inputStream().use(EvidenceArchive::readLimited), null, active)
     }
 
     suspend fun resume() = serialized { reconcile() }
 
-    private suspend fun stage(input: InputStream, id: String?) {
-        val (task, step) = store.photoBinding() ?: return
+    private suspend fun stage(data: ByteArray, id: String?, active: PhoneTaskStore.PhotoBinding?) {
+        val sha = PhotoIntegrity.sha256(data)
+        val count = data.size.toLong()
+        fun matches(photo: PhotoUploadPayload) = (id == null || id == photo.photoId) &&
+            photo.sizeBytes == count && sha.equals(photo.sha256, true)
+        val candidates = pending().filter { matches(it.photo) }
+        if (candidates.size > 1) {
+            status("照片存在多个可能归属，已隔离，请重新发送")
+            return
+        }
+        val pending = candidates.singleOrNull()
+        // Do not charge a duplicate delivery against the next step's staging quota.
+        if (pending == null && active?.known?.any(::matches) != false) return
+        val task = pending?.task ?: active?.task ?: return
+        val step = pending?.photo?.stepId ?: active?.step ?: return
         val existing = parts()
-        check(existing.size < MAX_ENTRIES)
-        val budget = minOf(PhotoIntegrity.maxBytes, MAX_TOTAL - existing.sumOf { it.size })
-        check(budget > 0 && (directory.isDirectory || directory.mkdirs()))
-        val temp = File(directory, UUID.randomUUID().toString())
-        var stored = false
-        try {
-            val digest = MessageDigest.getInstance("SHA-256")
-            var count = 0L
-            FileOutputStream(temp).use { output ->
-                val bytes = ByteArray(8192)
-                while (true) {
-                    val n = input.read(bytes)
-                    if (n < 0) break
-                    count += n
-                    require(count <= budget)
-                    digest.update(bytes, 0, n)
-                    output.write(bytes, 0, n)
+        if (existing.none { it.task == task && it.step == step && it.sha == sha && it.id == id }) {
+            check(existing.size < MAX_ENTRIES && count <= MAX_TOTAL - existing.sumOf { it.size })
+            check(directory.isDirectory || directory.mkdirs())
+            val temp = File(directory, UUID.randomUUID().toString())
+            var stored = false
+            try {
+                FileOutputStream(temp).use { output ->
+                    output.write(data)
+                    output.fd.sync()
                 }
-                output.fd.sync()
-            }
-            val sha = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-            if (existing.none { it.task == task && it.step == step && it.sha == sha && it.id == id && !it.quarantined }) {
                 val part = Part(temp.name, id, sha, count, System.currentTimeMillis(), task, step)
                 stored = prefs.edit().putString("part-" + temp.name, gson.toJson(part)).commit()
                 check(stored)
+            } finally {
+                if (!stored) temp.delete()
             }
-        } finally {
-            if (!stored) temp.delete()
         }
         reconcile()
     }
@@ -137,7 +149,7 @@ internal class PhonePhotoInbox(
     private suspend fun reconcile() {
         val metadata = pending()
         // Once ambiguous, a file must not become eligible merely because another ACK
-        // removed one candidate. Leave that part isolated until the bounded expiry.
+        // removed one candidate. Retire the isolated part at the next cleanup.
         val available = parts().filterNot { it.quarantined }.filter { part ->
             if (metadata.count { part.matches(it) } <= 1) true else {
                 check(prefs.edit().putString("part-" + part.name, gson.toJson(part.copy(quarantined = true))).commit())

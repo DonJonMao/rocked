@@ -23,7 +23,7 @@ class InspectionServerClientTest {
     private lateinit var endpoint: String
     private val requests = Collections.synchronizedList(mutableListOf<String>())
     private val bytes = byteArrayOf(1, 2, 3, 4)
-    @Volatile private var receipt = """{"id":"task-1","status":"returned"}"""
+    @Volatile private var receipt = """{"id":"task-1","status":"returned","returned_by":"admin","returned_at":"2026-12-23T10:15:30Z","return_reason":"设备停用"}"""
     @Volatile private var returnBody = ""
     private var failurePath = ""
     private var failureStatus = 500
@@ -155,15 +155,22 @@ class InspectionServerClientTest {
     @Test fun returnRequiresConfirmedReceiptForThisTask() = runBlocking {
         suspend fun call(reason: String? = null) =
             InspectionServerClient.taskStatus(endpoint, "device-token", "task-1", reason, enforceHttps = false)
-        assertEquals("returned", call("设备错误").getOrThrow())
+        val reply = call("设备错误").getOrThrow()
+        assertEquals("returned", reply.status)
+        assertEquals(ServerReturn("task-1", "设备停用", "admin", "2026-12-23T10:15:30Z"), reply.returned)
         assertEquals("""{"reason":"设备错误"}""", returnBody)
-        assertEquals("returned", call().getOrThrow())
+        assertEquals("returned", call().getOrThrow().status)
         assertEquals(listOf("POST /api/inspection/tasks/task-1/return", "GET /api/inspection/tasks/task-1/status"), requests.toList())
-        receipt = """{"id":"another","status":"returned"}"""
+        val valid = receipt
+        receipt = valid.replace("task-1", "another")
+        assertTrue(call("重试").isFailure)
+        receipt = valid.replace("2026-12-23T10:15:30Z", "yesterday")
+        assertTrue(call().isFailure)
+        receipt = """{"id":"task-1","status":"returned"}"""
         assertTrue(call("重试").isFailure)
         receipt = """{"id":"task-1","status":"received"}"""
         assertTrue(call("重试").isFailure)
-        assertEquals("received", call().getOrThrow())
+        assertEquals("received", call().getOrThrow().status)
         failurePath = "/api/inspection/tasks/task-1/return"
         failureStatus = 409
         assertTrue(call("重试").isFailure)

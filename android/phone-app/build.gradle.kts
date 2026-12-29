@@ -62,7 +62,7 @@ android {
         applicationId = phoneApplicationId
         minSdk = 24
         targetSdk = 34
-        versionCode = 5
+        versionCode = 6
         versionName = "0.2.1"
         buildConfigField("String", "ROKID_APP_ID", buildConfigString("rokid.appId"))
         buildConfigField("String", "ROKID_APP_SECRET", buildConfigString("rokid.appSecret"))

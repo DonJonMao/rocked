@@ -13,7 +13,17 @@ data class ProtocolEnvelope(
     val sentAt: String,
     val deviceId: String? = null,
     val payload: JsonObject = JsonObject(),
-)
+) {
+    // Build 5 stored complete rechecks as v1. Keep reading those snapshots.
+    // Only a dispatch carrying both evidence obligations can use v2.
+    internal fun supportedVersion(): Boolean = version == 1 ||
+        (version == RECHECK_VERSION && type == "task.dispatch" &&
+            payload.has("recheckOf") && payload.has("requiredPhotoStepIds"))
+
+    companion object {
+        const val RECHECK_VERSION = 2
+    }
+}
 
 /**
  * Small, persistence-friendly replay ledger for protocol messages.
@@ -178,6 +188,8 @@ data class TaskAckPayload(
     val accepted: Boolean,
     val reason: String? = null,
     val retryable: Boolean = false,
+    /** A task.return may reserve the connection for a specific replacement. */
+    val replacementTaskId: String? = null,
 )
 
 data class StepAckPayload(
@@ -193,7 +205,12 @@ data class PhotoAckPayload(
     val accepted: Boolean,
     val reason: String? = null,
     val retryable: Boolean = false,
-)
+    val requestOriginal: Boolean = false,
+) {
+    init {
+        require(!requestOriginal || (!accepted && retryable)) { "原图请求必须为可重试的拒绝回执" }
+    }
+}
 
 data class TaskCompletePayload(
     val accepted: Boolean,
@@ -383,16 +400,22 @@ object ManualAssetCode {
 }
 
 object TaskGuard {
-    private val identifier = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+    internal val identifier = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
     private val cabinetTemplates = setOf("template-cabinet-inspection", "demo-cabinet")
 
     private fun validIds(ids: List<String>): Boolean = ids.all(identifier::matches) && ids.distinct().size == ids.size
+
+    private val datePattern = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+    fun validDate(value: String): Boolean = datePattern.matches(value) && runCatching {
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply { isLenient = false }.parse(value)
+    }.isSuccess
 
     /** Identity checks shared by file import and direct Glass3 delivery. */
     fun validateDispatchEnvelope(envelope: ProtocolEnvelope): List<String> {
         val errors = mutableListOf<String>()
         if (envelope.type != "task.dispatch") errors += "消息类型必须是 task.dispatch"
-        if (envelope.version != 1) errors += "不支持的 task.dispatch 协议版本：${envelope.version}"
+        if (!envelope.supportedVersion()) errors += "不支持的 task.dispatch 协议版本：${envelope.version}"
         if (envelope.commandId.isNullOrBlank()) errors += "task.dispatch 缺少 commandId"
         if (!identifier.matches(envelope.taskId.orEmpty())) errors += "task.dispatch 缺少或不支持此 taskId"
         if (!envelope.commandId.isNullOrBlank() && !envelope.taskId.isNullOrBlank() &&
@@ -430,11 +453,7 @@ object TaskGuard {
             errors += "巡检设备不属于所选模板"
         }
         task.schedule?.let { schedule ->
-            val validDate = runCatching {
-                java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply { isLenient = false }.parse(schedule.date)
-                schedule.date.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))
-            }.getOrDefault(false)
-            if (!validDate) errors += "巡检日期无效"
+            if (!validDate(schedule.date)) errors += "巡检日期无效"
             if (!StepValidator.timePattern.matches(schedule.timeSlot)) errors += "巡检时段格式应为 HH:mm"
             if (task.template.timeSlots.isNotEmpty() && schedule.timeSlot !in task.template.timeSlots) {
                 errors += "巡检时段不属于所选模板"

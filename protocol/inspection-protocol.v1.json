@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://inspection-demo.local/protocol/inspection-protocol.v1.json",
-  "title": "智能穿戴巡检协议 v1",
+  "title": "智能穿戴巡检协议 v1 及复检派单 v2",
   "description": "管理端、手机端和 Rokid 眼镜端之间的最小业务消息协议。控制消息可走文本通道，照片等大文件走 P2P 文件通道。",
   "type": "object",
   "required": ["type", "version", "messageId", "sentAt", "payload"],
   "properties": {
     "type": { "type": "string", "enum": ["task.dispatch", "task.return", "task.ack", "task.start", "task.pause", "task.resume", "step.draft", "step.complete", "step.ack", "photo.upload", "photo.ack", "task.complete", "device.heartbeat"] },
-    "version": { "const": 1 },
+    "version": { "enum": [1, 2] },
     "messageId": { "type": "string", "minLength": 1 },
     "commandId": { "type": "string", "minLength": 1, "description": "task.dispatch 使用 cmd-dispatch-{taskId}；其他消息按各自 commandId 生成器生成" },
     "taskId": { "type": "string", "minLength": 1 },
@@ -16,6 +16,15 @@
     "payload": { "type": "object" }
   },
   "allOf": [
+    {
+      "if": { "properties": { "version": { "const": 2 } } },
+      "then": {
+        "properties": {
+          "type": { "const": "task.dispatch" },
+          "payload": { "required": ["recheckOf", "requiredPhotoStepIds"] }
+        }
+      }
+    },
     {
       "if": { "properties": { "type": { "const": "task.return" } } },
       "then": {
@@ -27,6 +36,7 @@
             "properties": {
               "accepted": { "const": true },
               "reason": { "type": "string", "pattern": "\\S" },
+              "replacementTaskId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
               "retryable": { "const": false }
             }
           }
@@ -137,7 +147,16 @@
     },
     {
       "if": { "properties": { "type": { "const": "photo.ack" } } },
-      "then": { "properties": { "payload": { "required": ["photoId"] } } }
+      "then": {
+        "properties": {
+          "payload": {
+            "required": ["photoId"],
+            "properties": { "requestOriginal": { "type": "boolean" } },
+            "if": { "required": ["requestOriginal"], "properties": { "requestOriginal": { "const": true } } },
+            "then": { "required": ["retryable"], "properties": { "accepted": { "const": false }, "retryable": { "const": true } } }
+          }
+        }
+      }
     },
     {
       "if": { "properties": { "type": { "const": "photo.upload" } } },

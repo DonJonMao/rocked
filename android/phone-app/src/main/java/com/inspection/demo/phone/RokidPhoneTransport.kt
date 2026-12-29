@@ -230,29 +230,33 @@ class RokidPhoneTransport(context: Context, store: PhoneTaskStore) {
         }.getOrDefault(false)
     }
 
+    private fun sentAt() = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date())
+
     fun sendDispatch(payload: TaskDispatchPayload, taskId: String) {
-        val envelope = ProtocolEnvelope(
-            type = "task.dispatch",
-            commandId = ProtocolCommandIds.dispatch(taskId),
-            taskId = taskId,
-            sentAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()),
-            payload = ProtocolCodec.json(payload),
-        )
-        val message = ProtocolCodec.encode(envelope)
-        sendControlText(message, rokidClientId, "task.dispatch") {
+        sendControl(ProtocolCodec.dispatch(taskId, payload, sentAt())) {
             onStatus("任务待眼镜确认")
         }
     }
 
-    private fun sendPhotoAck(taskId: String, photo: PhotoUploadPayload, result: PhoneTaskStore.CompletionResult) {
+    internal suspend fun requestOriginal(taskId: String, photo: PhotoUploadPayload) {
+        // Establish the original binding before a retransmitted stream can arrive.
+        if (!inbox.metadata(taskId, photo)) return
+        sendPhotoAck(taskId, PhotoAckPayload(photo.photoId, accepted = false,
+            reason = "手机原图缺失，请重传", retryable = true, requestOriginal = true))
+    }
+
+    private fun sendPhotoAck(taskId: String, photo: PhotoUploadPayload, result: PhoneTaskStore.CompletionResult) =
+        sendPhotoAck(taskId, PhotoAckPayload(photo.photoId, result.accepted, result.reason, result.retryable))
+
+    private fun sendPhotoAck(taskId: String, ack: PhotoAckPayload) {
         val envelope = ProtocolEnvelope(
             type = "photo.ack",
-            commandId = ProtocolCommandIds.photoAck(photo.photoId, result.accepted),
+            commandId = ProtocolCommandIds.photoAck(ack.photoId, ack.accepted),
             taskId = taskId,
-            sentAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()),
-            payload = ProtocolCodec.json(PhotoAckPayload(photo.photoId, result.accepted, result.reason, result.retryable)),
+            sentAt = sentAt(),
+            payload = ProtocolCodec.json(ack),
         )
-        sendControlText(ProtocolCodec.encode(envelope), rokidClientId, "photo.ack")
+        sendControl(envelope)
     }
 
     fun sendStepAck(
@@ -266,19 +270,19 @@ class RokidPhoneTransport(context: Context, store: PhoneTaskStore) {
             type = "step.ack",
             commandId = ProtocolCommandIds.stepAck(taskId, payload.expectedStepId, payload.revision, accepted),
             taskId = taskId,
-            sentAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()),
+            sentAt = sentAt(),
             payload = ProtocolCodec.json(StepAckPayload(payload.expectedStepId, payload.revision, accepted, reason, payload.requestId)),
         )
-        sendControlText(ProtocolCodec.encode(envelope), rokidClientId, "step.ack", onSent)
+        sendControl(envelope, onSent)
     }
 
-    fun sendTaskReturn(taskId: String) {
+    fun sendTaskReturn(taskId: String, reason: String = "手机已退单，原记录保留", replacementTaskId: String? = null) {
         val envelope = ProtocolEnvelope(
             type = "task.return", commandId = ProtocolCommandIds.taskReturn(taskId), taskId = taskId,
-            sentAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()),
-            payload = ProtocolCodec.json(TaskAckPayload(accepted = true, reason = "手机已退单，原记录保留")),
+            sentAt = sentAt(),
+            payload = ProtocolCodec.json(TaskAckPayload(accepted = true, reason = reason, replacementTaskId = replacementTaskId)),
         )
-        sendControlText(ProtocolCodec.encode(envelope), rokidClientId, "task.return")
+        sendControl(envelope)
     }
 
     fun sendTaskComplete(taskId: String) {
@@ -286,14 +290,17 @@ class RokidPhoneTransport(context: Context, store: PhoneTaskStore) {
             type = "task.complete",
             commandId = ProtocolCommandIds.taskComplete(taskId),
             taskId = taskId,
-            sentAt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date()),
+            sentAt = sentAt(),
             payload = ProtocolCodec.json(TaskCompletePayload(accepted = true)),
         )
-        sendControlText(ProtocolCodec.encode(envelope), rokidClientId, "task.complete")
+        sendControl(envelope)
     }
 
-    private fun sendControlText(message: String, clientId: String, label: String, onSent: () -> Unit = {}) {
+    private fun sendControl(envelope: ProtocolEnvelope, onSent: () -> Unit = {}) {
         if (released) return
+        val label = envelope.type
+        val clientId = rokidClientId
+        val message = ProtocolCodec.encode(envelope)
         if (!canSend()) return onStatus("$label 待发送，请重新确认目标并连接蓝牙")
         val service = PSecuritySDK.getMessageService() ?: return onStatus("$label 未发送，消息服务不可用")
         val sent = bluetoothReady() && runCatching { service.sendTextMessageByClassicBT(message, clientId) }.isSuccess

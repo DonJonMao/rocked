@@ -1,6 +1,6 @@
 import type { EvidencePhoto } from '../domain/types';
 import { usablePhoto } from '../domain/evidence';
-import { validateImage } from '../features/captureImage';
+import { validateImage } from './imageValidation';
 
 // A Blob is immutable. Keep the original fingerprint, never sign a replacement
 // encountered when reopening an old record.

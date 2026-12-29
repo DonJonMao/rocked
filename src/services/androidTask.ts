@@ -8,7 +8,7 @@ import type { Task } from '../domain/types';
  */
 export interface AndroidTaskDispatchEnvelope {
   type: 'task.dispatch';
-  version: 1;
+  version: 1 | 2;
   messageId: string;
   commandId: string;
   taskId: string;
@@ -87,7 +87,8 @@ export function toAndroidTaskDispatch(
   }
   return {
     type: 'task.dispatch',
-    version: 1,
+    // Earlier clients silently discard unknown payload fields. Reject that downgrade.
+    version: task.reinspectionOf ? 2 : 1,
     messageId: messageId(task, sentAt, options.messageId),
     commandId: `cmd-dispatch-${task.id}`,
     taskId: task.id,

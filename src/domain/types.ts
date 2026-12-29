@@ -107,10 +107,10 @@ export interface AppState {
   events: AuditEvent[];
   processedCommandIds: string[];
 }
-type TaskCommand = { taskId: string };
+type TaskCommand = { taskId: string; expectedRevision?: number };
 type StepCommand = TaskCommand & { expectedStepId: string };
 export type Command = { commandId: string } & (
-  | { type: 'dispatch'; assetId: string; assigneeId: string; templateId?: string; schedule?: InspectionSchedule }
+  | { type: 'dispatch'; expectedVersion?: number; assetId: string; assigneeId: string; templateId?: string; schedule?: InspectionSchedule }
   | ({ type: 'start' } & TaskCommand)
   | ({ type: 'pause' } & TaskCommand)
   | ({ type: 'resume' } & TaskCommand)
@@ -119,6 +119,6 @@ export type Command = { commandId: string } & (
   | ({ type: 'complete'; draft?: Draft } & StepCommand)
   | ({ type: 'addPhoto'; photo: EvidencePhoto } & StepCommand)
   | ({ type: 'deletePhoto'; photoId: string } & StepCommand)
-  | { type: 'saveTemplate'; template: Template }
+  | { type: 'saveTemplate'; expectedVersion?: number; template: Template }
   | { type: 'reset' }
 );

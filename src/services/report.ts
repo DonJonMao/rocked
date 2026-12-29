@@ -1,4 +1,5 @@
 import { linkedPhotos, photoIssue, usablePhoto } from '../domain/evidence';
+import { recheckPlan } from '../domain/reinspection';
 import { isInactive } from '../domain/readings';
 import type { AppState, EvidencePhoto, Task } from '../domain/types';
 
@@ -30,6 +31,8 @@ export function reportConclusion(task: Task): string {
 /** Export durable data only. Blob bytes stay in IndexedDB; URLs are never persisted. */
 export function exportRecord(state: AppState, task: Task) {
   if (task.status === 'needs_review') throw new Error('原单待复查，不能导出报告');
+  const plan = recheckPlan(state, task);
+  if (plan) throw new Error(plan.reason);
   const issue = photoIssue(task, state.photos);
   if (issue) throw new Error(issue.message);
   return {

@@ -15,7 +15,10 @@ class DispatchRetryController(
     private val retryDelayMs: Long = 4_000L,
     private val expired: () -> Unit = {},
 ) {
-    data class Task(val taskId: String, val payload: TaskDispatchPayload, val completed: Boolean = false)
+    data class Task(
+        val taskId: String, val payload: TaskDispatchPayload, val completed: Boolean = false,
+        val localRecheck: Boolean = false,
+    )
 
     private var targetTaskId: String? = null
     private var generation = 0L

@@ -224,3 +224,48 @@ it('commits both reinspection records and their audit entries atomically across 
   expect(stored.events.slice(-2).map(e => e.taskId)).toEqual([held.id, fresh.id]);
   expect(stored.events.some(e => e.type === 'completed')).toBe(false);
 });
+
+it('serializes local keystrokes but never rebases stale edits on another tab or on a read-only export', async () => {
+  const first = setup();
+  const initial = await atPhotoStep(first.service);
+  const task = initial.tasks[0];
+  const second = setup(first.name);
+  await second.service.init();
+  const where = { taskId: task.id, expectedStepId: task.currentStepId };
+  const draft = (note: string) => command({ type: 'draft', ...where, draft: { result: 'abnormal', note } });
+  const pending = ['漏', '漏水', '漏水严重'].map(note => second.service.execute(draft(note)));
+  const latest = (await Promise.all(pending)).at(-1)!;
+  expect(latest.tasks[0].revision).toBe(task.revision + 3);
+  expect((await first.service.snapshot()).tasks[0].stepRecords[1].draft.note).toBe('漏水严重');
+  for (const operation of [
+    draft('无异常'), command({ type: 'addPhoto', ...where, photo: photo(initial) }),
+    command({ type: 'pause', taskId: task.id }), command({ type: 'complete', ...where, draft: { result: 'normal' } }),
+    command({ type: 'reset' }),
+  ]) await expect(first.service.execute(operation)).rejects.toThrow(/过期|已更新/);
+  expect(await first.service.init()).toEqual(latest);
+});
+
+it('rejects both saving and dispatching an unseen template revision without discarding the newer rules', async () => {
+  const first = setup();
+  const second = setup(first.name);
+  const original = await first.service.init();
+  const template = (await second.service.init()).template;
+  template.steps[1].requirements.minPhotos = 2;
+  const newer = await second.service.execute(command({ type: 'saveTemplate', template }));
+  await expect(first.service.execute(command({ type: 'saveTemplate', template: { ...original.template, name: '旧版改名' } }))).rejects.toThrow('已更新至 v2');
+  await expect(first.service.execute(command({ type: 'dispatch', assetId: 'asset-a03', assigneeId: 'worker-zhang' }))).rejects.toThrow('已更新至 v2');
+  expect(await first.service.init()).toEqual(newer);
+  expect(newer.template.steps[1].requirements.minPhotos).toBe(2);
+});
+
+it('rejects incomplete evidence even if the platform decoder returns dimensions', async () => {
+  const { service } = setup();
+  const state = await atPhotoStep(service);
+  for (const [ext, type] of [['jpg', 'jpeg'], ['png', 'png'], ['webp', 'webp']]) {
+    const image = photo(state);
+    const data = readFileSync(`tests/fixtures/cabinet.${ext}`);
+    image.blob = new NodeBlob([data.subarray(0, -1)], { type: `image/${type}` }) as unknown as Blob;
+    await expect(service.execute(command({ type: 'addPhoto', taskId: image.taskId, expectedStepId: image.stepId, photo: image }))).rejects.toThrow('文件不完整');
+  }
+  expect(await service.snapshot()).toEqual(state);
+});

@@ -21,8 +21,14 @@ class ProtocolAcceptanceTest {
         val envelope = message("task-dispatch")
         assertTrue(TaskGuard.validateDispatchEnvelope(envelope).isEmpty())
         val id = requireNotNull(envelope.taskId)
-        dir.listFiles().orEmpty().filter { it.name.endsWith(".example.json") && it.name != "device-heartbeat.example.json" }
-            .forEach { assertEquals(it.name, id, ProtocolCodec.decode(it.readText()).taskId) }
+        // An example may be a distinct scenario (e.g. a returned task cannot also complete).
+        val sessions = mapOf("task.return" to "job-1", "device.heartbeat" to null)
+        dir.listFiles().orEmpty().filter { it.name.endsWith(".example.json") }.forEach { file ->
+            val sample = ProtocolCodec.decode(file.readText())
+            val expected = if (sample.type == "task.dispatch" && sample.version == 2) "retake-1"
+                else sessions.getOrDefault(sample.type, id)
+            assertEquals(file.name, expected, sample.taskId)
+        }
         val task = read<TaskDispatchPayload>("task-dispatch")
         assertTrue(TaskGuard.validateDispatch(task).isEmpty())
         assertTrue(read<TaskAckPayload>("task-ack").accepted)
@@ -66,6 +72,20 @@ class ProtocolAcceptanceTest {
         assertTrue(upload.contains(photo.sha256!!))
         assertFalse(upload.contains("abnormalStepCount"))
         assertTrue(InspectionReportCodec.encode(report).contains("requestId"))
+    }
+
+    @Test fun returnAndRecheckUseSeparateTaskIdentities() {
+        val returned = message("task-return")
+        assertEquals("job-1", returned.taskId)
+        val receipt = read<TaskAckPayload>("task-return")
+        assertTrue(receipt.accepted && !receipt.reason.isNullOrBlank())
+        val recheck = message("task-recheck")
+        val task = read<TaskDispatchPayload>("task-recheck")
+        assertTrue(TaskGuard.validateDispatchEnvelope(recheck).isEmpty())
+        assertTrue(TaskGuard.validateDispatch(task).isEmpty())
+        assertEquals("task-building4-0001", task.recheckOf)
+        assertEquals(listOf("chiller-pressure"), task.requiredPhotoStepIds)
+        assertEquals(2, recheck.version)
     }
 
     @Test fun reportBreaksDownAttentionAndPreservesOptionalEngineer() {

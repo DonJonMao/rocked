@@ -34,6 +34,35 @@ class RecoveryProtocolTest {
         assertFalse(InspectionReportCodec.encodeForUpload(report).contains("requiredPhotoStepIds"))
     }
 
+    @Test fun versionIsRequiredOnlyForNewRetakesAndCannotBeUsedForUnrelatedMessages() {
+        val legacy = dispatch(task)
+        val next = ProtocolCodec.dispatch("retake", task, legacy.sentAt)
+        assertEquals(2, next.version)
+        assertEquals(task, ProtocolCodec.payload(ProtocolCodec.decode(ProtocolCodec.encode(next)), TaskDispatchPayload::class.java))
+        val ordinary = ProtocolCodec.dispatch("ordinary", task.copy(recheckOf = null, requiredPhotoStepIds = null), legacy.sentAt)
+        assertEquals(1, ordinary.version)
+        val malformed = ordinary.copy(version = 2)
+        assertTrue(TaskGuard.validateDispatchEnvelope(malformed).isNotEmpty())
+        assertTrue(runCatching { ProtocolCodec.decode(ProtocolCodec.encode(malformed)) }.isFailure)
+        assertTrue(runCatching { ProtocolCodec.payload(next.copy(type = "task.ack"), TaskAckPayload::class.java) }.isFailure)
+        assertTrue(runCatching { ProtocolCodec.dispatch("original", task, legacy.sentAt) }.isFailure)
+    }
+
+    @Test fun requestOriginalIsExplicitAndNeverAnAcceptance() {
+        val ack = PhotoAckPayload("image", false, "请补回", retryable = true, requestOriginal = true)
+        val response = ProtocolEnvelope("photo.ack", taskId = "retake", sentAt = "2026-12-28T01:00:00Z",
+            commandId = ProtocolCommandIds.photoAck("image", false), payload = ProtocolCodec.json(ack))
+        fun parse(): PhotoAckPayload = ProtocolCodec.payload(
+            ProtocolCodec.decode(ProtocolCodec.encode(response)), PhotoAckPayload::class.java) as PhotoAckPayload
+        assertEquals(ack, parse())
+        response.payload.remove("requestOriginal")
+        assertFalse(parse().requestOriginal)
+        response.payload.addProperty("requestOriginal", true)
+        response.payload.addProperty("retryable", false)
+        assertTrue(runCatching { parse() }.isFailure)
+        assertTrue(runCatching { ack.copy(accepted = true) }.isFailure)
+    }
+
     @Test fun invalidRetakeLinkAndInvalidTargetsRejected() {
         for (ids in listOf(null, listOf(), listOf("other"), listOf("meter", "meter"))) {
             assertTrue(TaskGuard.validateDispatch(task.copy(requiredPhotoStepIds = ids)).isNotEmpty())
@@ -42,6 +71,40 @@ class RecoveryProtocolTest {
         assertTrue(runCatching {
             ProtocolCodec.payload(dispatch(task.copy(recheckOf = "retake")), TaskDispatchPayload::class.java)
         }.isFailure)
+    }
+
+    @Test fun dateValidationIsSharedByPreviewAndDispatch() {
+        for (day in listOf("", "   ", "2026-02-29", "2026-12-3", "2026-12-30T12:00")) {
+            assertFalse(day, TaskGuard.validDate(day))
+            val payload = task.copy(schedule = task.schedule!!.copy(date = day))
+            assertTrue(TaskGuard.validateDispatch(payload).contains("巡检日期无效"))
+        }
+        assertTrue(TaskGuard.validDate("2028-02-29"))
+    }
+
+    @Test fun onlyExplicitlyLinkedIntactRetakesCoverEachMissingStep() {
+        val due = setOf("meter", "valve")
+        val damaged = RecheckEvidence("b", task) { false }
+        val replacement = RecheckEvidence("c", task.copy(recheckOf = "b")) { it == "meter" }
+        val legacy = RecheckEvidence("legacy", task.copy(requiredPhotoStepIds = null)) { fail(); true }
+        val unrelated = RecheckEvidence("other", task.copy(recheckOf = "elsewhere")) { fail(); true }
+        val attempts = listOf(replacement, legacy, unrelated)
+        assertEquals(due, remainingPhotoSteps("original", due, attempts))
+        assertEquals(setOf("valve"), remainingPhotoSteps("original", due, attempts + damaged))
+        val cycle = RecheckEvidence("original", task.copy(recheckOf = "b")) { fail(); true }
+        assertEquals(due, remainingPhotoSteps("original", due, listOf(damaged, cycle)))
+    }
+
+    @Test fun returnedReportCannotBeRequeuedOrOverwrittenByLateCompletions() {
+        val jobs = listOf(InspectionSyncEntry("r", "r", "{}", 1, state = InspectionSyncEntry.STATE_RETURNED))
+        with(InspectionSyncQueue) {
+            assertTrue(due(jobs, Long.MAX_VALUE).isEmpty())
+            assertEquals(jobs, markSending(jobs, "r"))
+            assertEquals(jobs, markSucceeded(jobs, "r"))
+            assertEquals(jobs, markRejected(jobs, "r", "409"))
+            assertEquals(jobs, markFailed(jobs, "r", 5, "timeout"))
+            assertEquals(jobs, recoverStaleSending(jobs, Long.MAX_VALUE))
+        }
     }
 
     @Test fun returnIsBoundToItsTaskAndRequiresConfirmedReason() {
@@ -53,6 +116,11 @@ class RecoveryProtocolTest {
         }
         val ack = TaskAckPayload(true, "退回")
         assertEquals(ack, parse(ack))
+        val replaced = ack.copy(replacementTaskId = "recheck-2")
+        assertEquals(replaced, parse(replaced))
+        for (invalid in listOf("", "retake", "other task")) {
+            assertTrue(runCatching { parse(ack.copy(replacementTaskId = invalid)) }.isFailure)
+        }
         assertTrue(runCatching { parse(ack, "another") }.isFailure)
         for (bad in listOf(ack.copy(reason = " "), ack.copy(accepted = false), ack.copy(retryable = true))) {
             assertTrue(runCatching { parse(bad) }.isFailure)

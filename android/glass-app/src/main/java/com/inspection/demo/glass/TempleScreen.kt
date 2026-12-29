@@ -27,7 +27,37 @@ internal class TempleKeys(
     private var source = ""
     private var previous = -1
 
+    // Some firmwares deliver only CLICK. Once a raw button edge is observed,
+    // accept clicks only for an uninterrupted press on the same focused action.
+    private var hasButtonEdges = false
+    private var buttonBinding: Long? = null
+
+    fun buttonDown() {
+        hasButtonEdges = true
+        buttonBinding = binding()
+    }
+
+    fun buttonUp() {
+        hasButtonEdges = true
+        if (buttonBinding != binding()) buttonBinding = null
+    }
+
+    fun buttonLong() {
+        hasButtonEdges = true
+        buttonBinding = null
+    }
+
+    fun buttonClick(double: Boolean): Boolean {
+        val bound = buttonBinding
+        buttonBinding = null
+        val current = binding() ?: return false
+        if (hasButtonEdges && bound != current) return false
+        activate(if (double) 2 else 0, "button")
+        return true
+    }
+
     fun cancelPress() {
+        buttonBinding = null
         pressedAt = null
         down = null
         repeated = false

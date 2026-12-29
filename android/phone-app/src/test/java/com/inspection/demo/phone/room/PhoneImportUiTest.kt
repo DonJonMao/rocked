@@ -5,6 +5,11 @@ import android.os.Looper
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.Spinner
+import android.widget.TextView
+import com.inspection.demo.protocol.Building4Catalog
+import com.inspection.demo.protocol.ProtocolCodec
 import androidx.appcompat.app.AlertDialog
 import androidx.core.view.descendants
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +49,55 @@ class PhoneImportUiTest {
             Thread.sleep(10)
         }
         fail("Timed out waiting for Android UI or Room")
+    }
+
+    @Test fun authoringRejectsBlankAndInvalidDatesAndAllowsCorrection() {
+        val ui = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = ui.get()
+        val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        var prepared: ImportedTaskDispatch? = null
+        PhoneTaskAuthoring(activity, Building4Catalog(activity)) { prepared = it }.addTo(form)
+        activity.setContentView(form)
+        await { form.descendants.filterIsInstance<Spinner>().elementAt(1).count > 0 }
+        val date = form.descendants.filterIsInstance<EditText>().first()
+        val preview = form.descendants.filterIsInstance<Button>().single()
+        for (invalid in listOf("", "   ", "2026-02-29")) {
+            date.setText(invalid)
+            preview.performClick()
+            assertNotNull(date.error)
+            assertNull(prepared)
+        }
+        date.setText("2026-02-28")
+        preview.performClick()
+        assertNull(date.error)
+        assertEquals("2026-02-28", prepared?.payload?.schedule?.date)
+        ui.pause().stop().destroy()
+    }
+
+    @Test fun previewSeparatesLegacyFilesFromMandatoryReinspectionAndNeverReleasesAnImportedParent() {
+        val ui = Robolectric.buildActivity(MainActivity::class.java, incoming()).setup()
+        val store = PhoneTaskStore(ui.get())
+        fun dialog(): AlertDialog {
+            await { ShadowDialog.getLatestDialog()?.isShowing == true }
+            return ShadowDialog.getLatestDialog() as AlertDialog
+        }
+        fun message() = dialog().findViewById<TextView>(android.R.id.message)!!.text.toString()
+        assertTrue(message().contains("仅普通巡检"))
+        dialog().getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        val original = TaskDispatchFileParser.parse(incoming().getStringExtra(Intent.EXTRA_TEXT)!!).getOrThrow()
+        val recheck = original.payload.copy(recheckOf = original.taskId, requiredPhotoStepIds = listOf("chiller-pressure"))
+        val envelope = ProtocolCodec.dispatch("external", recheck, "2026-12-23T10:15:30Z")
+        ui.newIntent(incoming().putExtra(Intent.EXTRA_TEXT, ProtocolCodec.encode(envelope)))
+        val text = message()
+        assertTrue(text.contains(original.taskId))
+        assertTrue(text.contains("chiller-pressure"))
+        assertTrue(text.contains("至少 1 张"))
+        assertFalse(text.contains("仅普通巡检"))
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { runBlocking { store.load()?.taskId } == "external" }
+        assertNull(runBlocking { store.replacementOnGlasses(original.taskId) })
+        ui.pause().stop().destroy()
     }
 
     @Test fun cancellingAndRotatingNeverSaveAndExplicitConfirmationIsIdempotent() {

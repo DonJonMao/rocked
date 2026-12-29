@@ -3,13 +3,20 @@ import { applyCommand } from '../domain/commands';
 import type { AppState, Command } from '../domain/types';
 import { IndexedDbRepository, type StateRepository } from '../repositories/indexedDb';
 
-/** Serial command boundary shared by all three UI regions. State is published only after commit. */
+/** One command queue per editor. Checking an export must never advance its editing baseline. */
 export class InspectionService {
   private tail: Promise<void> = Promise.resolve();
+  private displayed?: AppState;
 
-  constructor(private readonly repository: StateRepository = new IndexedDbRepository()) {}
+  private readonly repository: StateRepository;
+
+  constructor(repository: StateRepository = new IndexedDbRepository()) { this.repository = repository; }
 
   init(): Promise<AppState> {
+    return this.queue(async () => this.displayed = await this.repository.load());
+  }
+
+  snapshot(): Promise<AppState> {
     return this.queue(() => this.repository.load());
   }
 
@@ -20,8 +27,15 @@ export class InspectionService {
       : structuredClone(command);
     return this.queue(async () => {
       if (captured.type === 'addPhoto') captured.photo = await preparePhoto(captured.photo);
-      const verify = captured.type === 'complete' || captured.type === 'reinspect' ? captured.taskId : undefined;
-      return this.repository.mutate((state) => applyCommand(state, captured), verify);
+      // A reinspection may rely on photos from a parent or another completed recheck.
+      const verify = captured.type === 'reinspect' || captured.type === 'complete'
+        ? { taskId: captured.taskId, includeRechecks: captured.type === 'reinspect' } : undefined;
+      // Compare inside the transaction. Rapid local edits build on the previous successful
+      // write, never a predicted counter that could be advanced by another connection.
+      const data = await this.repository.mutate(
+        state => applyCommand(state, captured, undefined, this.displayed), verify);
+      this.displayed = data;
+      return data;
     });
   }
 

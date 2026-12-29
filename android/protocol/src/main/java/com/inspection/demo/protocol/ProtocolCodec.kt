@@ -21,6 +21,18 @@ object ProtocolCodec {
     fun encode(envelope: ProtocolEnvelope): String = gson.toJson(envelope)
     fun json(value: Any): JsonObject = gson.toJsonTree(value).asJsonObject
 
+    /** Re-issue even legacy rechecks with a version old clients must reject. */
+    fun dispatch(taskId: String, task: TaskDispatchPayload, sentAt: String): ProtocolEnvelope {
+        val recheck = task.recheckOf != null || task.requiredPhotoStepIds != null
+        if (recheck) require(task.recheckOf != taskId && !task.recheckOf.isNullOrBlank() &&
+            !task.requiredPhotoStepIds.isNullOrEmpty()) { "复检单缺少有效的原单或补拍步骤" }
+        return ProtocolEnvelope(
+            type = "task.dispatch", version = if (recheck) ProtocolEnvelope.RECHECK_VERSION else 1,
+            taskId = taskId, commandId = ProtocolCommandIds.dispatch(taskId),
+            sentAt = sentAt, payload = json(task),
+        )
+    }
+
     fun decode(raw: String): ProtocolEnvelope {
         require(raw.length <= 2 * 1024 * 1024 && raw.toByteArray().size <= 2 * 1024 * 1024) { "协议消息超过 2 MB" }
         val root = JsonReader(raw.reader()).use { input ->
@@ -29,7 +41,7 @@ object ProtocolCodec {
             value.asJsonObject
         }
         require(envelopeKeys.containsAll(root.keySet())) { "协议含有未知顶层字段" }
-        require(root.positive("version") == 1) { "不支持的协议版本" }
+        val version = root.positive("version")
         val type = root.required("type")
         val task = root.string("taskId")
         val command = root.string("commandId")
@@ -45,7 +57,7 @@ object ProtocolCodec {
             val expected = when (type) {
                 "task.dispatch" -> ProtocolCommandIds.dispatch(task)
                 "task.return" -> {
-                    require(task.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}"))) { "退单编号无效" }
+                    require(TaskGuard.identifier.matches(task)) { "退单编号无效" }
                     ProtocolCommandIds.taskReturn(task)
                 }
                 "task.start" -> ProtocolCommandIds.taskStart(task)
@@ -66,10 +78,12 @@ object ProtocolCodec {
             }
             require(command == expected) { "commandId 与任务或步骤不匹配" }
         }
-        return ProtocolEnvelope(type, 1, root.required("messageId"), command, task, sentAt, device, body)
+        return ProtocolEnvelope(type, version, root.required("messageId"), command, task, sentAt, device, body).also {
+            require(it.supportedVersion()) { "不支持的协议版本或缺少复检信息" }
+        }
     }
 
-    private fun checkInstant(value: String) {
+    fun checkInstant(value: String) {
         require(instant.matches(value)) { "时间须使用带时区的 ISO 日期时间" }
         // API 24 lacks java.time. Strip fractional seconds only for the calendar validity check.
         val basic = value.replace(Regex("""\.\d+"""), "")
@@ -143,7 +157,7 @@ object ProtocolCodec {
     }
 
     fun payload(envelope: ProtocolEnvelope, type: Class<out Any>): Any {
-        require(envelope.version == 1) { "不支持的协议版本" }
+        require(envelope.supportedVersion()) { "不支持的协议版本" }
         val body = envelope.payload
         val payload: Any = when (envelope.type) {
             "task.dispatch" -> decodeTaskDispatch(body).also {
@@ -151,14 +165,19 @@ object ProtocolCodec {
             }
             "task.return" -> {
                 require(body.bool("accepted") && !body.bool("retryable", false)) { "未确认退单" }
-                TaskAckPayload(true, body.required("reason").also { require(it.isNotBlank() && it.length <= 256) })
+                val replacement = body.string("replacementTaskId")?.also {
+                    require(TaskGuard.identifier.matches(it) && it != envelope.taskId) { "关联复检编号无效" }
+                }
+                TaskAckPayload(true, body.required("reason").also { require(it.length <= 256) },
+                    replacementTaskId = replacement)
             }
             "step.draft", "step.complete" -> decodeStep(body, envelope.type == "step.draft")
             "task.ack", "task.start", "task.pause", "task.resume" ->
                 TaskAckPayload(body.bool("accepted"), body.string("reason"), body.bool("retryable", false))
             "step.ack" -> StepAckPayload(body.required("expectedStepId"), body.positive("revision"), body.bool("accepted"),
                 body.string("reason"), body.requestId())
-            "photo.ack" -> PhotoAckPayload(body.required("photoId"), body.bool("accepted"), body.string("reason"), body.bool("retryable", false))
+            "photo.ack" -> PhotoAckPayload(body.required("photoId"), body.bool("accepted"), body.string("reason"),
+                body.bool("retryable", false), body.bool("requestOriginal", false))
             "task.complete" -> TaskCompletePayload(body.bool("accepted"), body.string("reason"))
             "photo.upload" -> PhotoUploadPayload(
                 body.required("photoId"), body.required("stepId"), body.required("fileName"),

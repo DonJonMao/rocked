@@ -1,3 +1,4 @@
+import { needsRecheckMigration, recheckFamilyIds } from '../domain/reinspection';
 import { intact } from '../services/photoIntegrity';
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { createInitialState, migrateCatalog } from '../data/seed';
@@ -13,9 +14,11 @@ interface InspectionDatabase extends DBSchema {
 const stores = ['configuration', 'tasks', 'photos', 'events'] as const;
 export const DATABASE_NAME = 'wearable-inspection-demo';
 
+type Verification = { taskId: string; includeRechecks: boolean };
+
 export interface StateRepository {
   load(): Promise<AppState>;
-  mutate(transition: (state: AppState) => AppState, verifyTaskId?: string): Promise<AppState>;
+  mutate(transition: (state: AppState) => AppState, verify?: Verification): Promise<AppState>;
 }
 
 export class StorageError extends Error {
@@ -31,7 +34,9 @@ export class IndexedDbRepository implements StateRepository {
 
   private readonly damaged = new Set<string>();
 
-  constructor(private readonly name = DATABASE_NAME) {}
+  private readonly name: string;
+
+  constructor(name = DATABASE_NAME) { this.name = name; }
 
   // Integrity flags describe this read only, never replace the original file or hash.
   private async verify(photos: EvidencePhoto[]) {
@@ -67,7 +72,7 @@ export class IndexedDbRepository implements StateRepository {
     return state;
   }
 
-  async mutate(transition: (state: AppState) => AppState, verifyTaskId?: string): Promise<AppState> {
+  async mutate(transition: (state: AppState) => AppState, verify?: Verification): Promise<AppState> {
     const db = await this.database();
     // Reading, checking guards, updating associations and writing events share one transaction.
     // IndexedDB also serializes this across tabs connected to the same local database.
@@ -87,15 +92,22 @@ export class IndexedDbRepository implements StateRepository {
       for (const photo of photos) {
         if (this.damaged.has(photo.id)) photo.integrityError = true;
       }
-      if (verifyTaskId && photos.length) {
-        const selected = photos.filter(photo => photo.taskId === verifyTaskId);
+      // Build 4 migrations also need verified parents before deriving an active checklist.
+      const migration = tasks.find(needsRecheckMigration);
+      if ((verify || migration) && photos.length) {
+        const family = verify?.includeRechecks ? recheckFamilyIds(tasks, verify.taskId) : new Set<string>();
+        if (verify) family.add(verify.taskId);
+        if (migration) {
+          for (const id of recheckFamilyIds(tasks, migration.id)) family.add(id);
+        }
+        const selected = photos.filter(photo => family.has(photo.taskId));
         if (selected.length) {
           // Decode and digest the actual rows used by this command. IndexedDB
           // otherwise auto-commits across non-IDB awaits. A single outstanding
           // key read keeps the write lock until validation, also across tabs.
           let finished = false;
           const checked = this.verify(selected).finally(() => { finished = true; });
-          do { await tx.objectStore('tasks').getKey(verifyTaskId); } while (!finished);
+          do { await tx.objectStore('configuration').getKey('state'); } while (!finished);
           await checked;
         }
       }

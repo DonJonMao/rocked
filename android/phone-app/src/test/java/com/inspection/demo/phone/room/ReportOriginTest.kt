@@ -86,6 +86,47 @@ class ReportOriginTest {
     }
 
     @Test fun clearingASessionDuringUploadPreventsTheNextRequest() = runBlocking {
+        uploadServer({ route ->
+            if (route == "POST reports") SyncSession.update("")
+            200 to ""
+        }) { url, requests ->
+            assertTrue(store.saveServerDispatch("session", task, url).accepted)
+            complete("session")
+            val worker = TestListenableWorkerBuilder.from(app, InspectionSyncWorker::class.java).build()
+            worker.upload(url, "synthetic", db)
+            assertEquals(listOf("POST reports"), requests.toList())
+            assertEquals(InspectionSyncEntry.STATE_FAILED, PhoneSyncStore(app, db, url).load().single().state)
+        }
+    }
+
+    @Test fun uploadConflictRequiresAValidReturnReceiptFromOriginalServer() = runBlocking {
+        uploadServer({ route ->
+            when (route) {
+                "POST reports" -> 409 to ""
+                "GET tasks/race/status" -> 200 to """{"id":"race","status":"returned","returned_by":"admin","returned_at":"2026-12-23T10:15:30.123456+00:00","return_reason":"改派"}"""
+                "GET tasks/conflict/status" -> 200 to """{"id":"conflict","status":"received"}"""
+                else -> 503 to ""
+            }
+        }) { url, requests ->
+            for (id in listOf("race", "conflict")) {
+                assertTrue(store.saveServerDispatch(id, task, url).accepted)
+                complete(id)
+            }
+            val worker = TestListenableWorkerBuilder.from(app, InspectionSyncWorker::class.java).build()
+            assertEquals(ListenableWorker.Result.success(), worker.upload(url, "synthetic", db))
+            assertEquals(2, requests.count { it == "POST reports" })
+            val states = PhoneSyncStore(app, db, url).load().associate { it.taskId to it.state }
+            assertEquals(InspectionSyncEntry.STATE_RETURNED, states["race"])
+            assertEquals(InspectionSyncEntry.STATE_REJECTED, states["conflict"])
+            assertEquals("改派", store.returnedReason("race"))
+            assertEquals("conflict", store.load()?.taskId)
+        }
+    }
+
+    private suspend fun uploadServer(
+        reply: (String) -> Pair<Int, String>,
+        test: suspend (String, List<String>) -> Unit,
+    ) {
         val fixture = InspectionHttpsLoopbackTest()
         val previous = HttpsURLConnection.getDefaultSSLSocketFactory()
         val directory = java.nio.file.Files.createTempDirectory("inspection-session-").toFile()
@@ -98,8 +139,10 @@ class ReportOriginTest {
                 socket.use {
                     val route = fixture.readRequest(it).first
                     requests.add(route)
-                    if (route == "POST reports") SyncSession.update("")
-                    it.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    val (status, body) = reply(route)
+                    it.getOutputStream().write(
+                        "HTTP/1.1 $status Test\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body".toByteArray()
+                    )
                 }
             }
         }
@@ -107,12 +150,7 @@ class ReportOriginTest {
             HttpsURLConnection.setDefaultSSLSocketFactory(ssl.socketFactory)
             val url = "https://127.0.0.1:${server.localPort}/api/inspection/reports"
             SyncSession.update("synthetic")
-            assertTrue(store.saveServerDispatch("session", task, url).accepted)
-            complete("session")
-            val worker = TestListenableWorkerBuilder.from(app, InspectionSyncWorker::class.java).build()
-            worker.upload(url, "synthetic", db)
-            assertEquals(listOf("POST reports"), requests.toList())
-            assertEquals(InspectionSyncEntry.STATE_FAILED, PhoneSyncStore(app, db, url).load().single().state)
+            test(url, requests)
         } finally {
             HttpsURLConnection.setDefaultSSLSocketFactory(previous)
             server.close()
@@ -140,6 +178,9 @@ class ReportOriginTest {
         return StepCompletePayload("second", 2, result = "normal", confirmed = true, photoIds = ids)
     }
 
+    private fun receipt(id: String, reason: String = "误领") =
+        ServerReturn(id, reason, "admin", "2026-12-23T10:15:30Z")
+
     @Test fun pendingReturnBlocksLateChangesAndOnlyIssuerCanConfirm() = runBlocking {
         val id = "misassigned"
         assertTrue(store.saveServerDispatch(id, task, endpoint).accepted)
@@ -152,27 +193,77 @@ class ReportOriginTest {
         assertFalse(restarted.markDelivery(id, "accepted").accepted)
         assertFalse(restarted.markStepComplete(id, StepCompletePayload("first", 1, confirmed = true, assetCode = "A-1")).accepted)
         assertFalse(restarted.saveDispatch("next", task).accepted)
-        assertFalse(restarted.confirmServerReturn(id, other).accepted)
-        assertFalse(restarted.confirmServerReturn("other", endpoint).accepted)
+        assertFalse(restarted.confirmServerReturn(receipt(id), other).accepted)
+        assertFalse(restarted.confirmServerReturn(receipt("other"), endpoint).accepted)
         assertTrue(restarted.requestReturn(id, "误领", endpoint).accepted)
-        assertTrue(restarted.confirmServerReturn(id, endpoint).accepted)
+        assertTrue(restarted.confirmServerReturn(receipt(id), endpoint).accepted)
         assertEquals("误领", restarted.returnedReason(id))
         assertEquals("returned", restarted.loadHistory().single().status)
         assertTrue(restarted.saveDispatch("next", task).accepted)
-        assertFalse(restarted.confirmServerReturn(id, endpoint).accepted)
+        assertFalse(restarted.confirmServerReturn(receipt(id), endpoint).accepted)
         assertFalse(restarted.saveServerDispatch(id, task, endpoint).accepted)
         assertEquals("next", restarted.load()?.taskId)
         assertTrue(PhoneSyncStore(app, db).load().isEmpty())
     }
 
-    @Test fun adminReturnReleasesOnlyIncompleteServerTask() = runBlocking {
+    @Test fun serverAttributionWinsOverPendingRequestButPreservesBoth() = runBlocking {
+        val id = "assignment"
+        assertTrue(store.saveServerDispatch(id, task, endpoint).accepted)
+        assertTrue(store.requestReturn(id, "手机误领", endpoint).accepted)
+        val returned = receipt(id, "调度改派")
+        assertTrue(store.confirmServerReturn(returned, endpoint).accepted)
+        val reopened = PhoneTaskStore(app, db)
+        assertEquals("调度改派", reopened.returnedReason(id))
+        assertEquals("手机误领", reopened.reportView(id)?.requestedReason)
+        assertEquals(returned, reopened.reportView(id)?.serverReturn)
+    }
+
+    @Test fun remoteReturnAndQueueTransitionAreAtomicWithoutReleasingANewerTask() = runBlocking {
+        val id = "done"
+        assertTrue(store.saveServerDispatch(id, task, endpoint).accepted)
+        complete(id)
+        val sync = PhoneSyncStore(app, db, endpoint)
+        val frozen = sync.load().single()
+        assertTrue(sync.markSending(id, 12))
+        assertTrue(store.saveDispatch("next", task).accepted)
+        val returned = receipt(id, "调度改派")
+        assertFalse(store.confirmServerReturn(returned, other, 12).accepted)
+        assertFalse(store.confirmServerReturn(returned, endpoint, 11).accepted)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            db.openHelper.writableDatabase.execSQL("CREATE TRIGGER full BEFORE INSERT ON inspection_task_history BEGIN SELECT RAISE(ABORT,'full'); END")
+        }
+        assertFalse(store.confirmServerReturn(returned, endpoint, 12).accepted)
+        assertEquals(InspectionSyncEntry.STATE_SENDING, sync.load().single().state)
+        assertNull(store.returnedReason(id))
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER full")
+        }
+        assertTrue(store.confirmServerReturn(returned, endpoint, 12).accepted)
+        val reopened = PhoneTaskStore(app, db)
+        assertEquals("next", reopened.load()?.taskId)
+        assertNull(reopened.load(id))
+        assertFalse(reopened.reportView(id)!!.canExport)
+        assertEquals(returned, reopened.reportView(id)!!.serverReturn)
+        assertFalse(reopened.markStepComplete(id, StepCompletePayload("third", 3, confirmed = true)).terminal)
+        assertFalse(sync.markSucceeded(id, 12))
+        assertTrue(sync.retryUnfinished(includeRejected = true))
+        val entry = sync.load().single()
+        assertEquals(frozen.reportJson, entry.reportJson)
+        assertEquals(InspectionSyncEntry.STATE_RETURNED, entry.state)
+        assertTrue(sync.due().isEmpty())
+    }
+
+    @Test fun adminReturnReleasesIncompleteButNeverAlreadyUploadedTask() = runBlocking {
         assertTrue(store.saveServerDispatch("server", task, endpoint).accepted)
-        assertTrue(store.confirmServerReturn("server", endpoint).accepted)
-        assertEquals("管理台已退单", store.returnedReason("server"))
+        assertTrue(store.confirmServerReturn(receipt("server", "设备停用"), endpoint).accepted)
+        assertEquals("设备停用", store.returnedReason("server"))
         assertTrue(store.saveServerDispatch("done", task, endpoint).accepted)
         complete("done")
         assertFalse(store.requestReturn("done", "误领", endpoint).accepted)
-        assertFalse(store.confirmServerReturn("done", endpoint).accepted)
+        val sync = PhoneSyncStore(app, db, endpoint)
+        assertTrue(sync.markSending("done", 1))
+        assertTrue(sync.markSucceeded("done", 1))
+        assertFalse(store.confirmServerReturn(receipt("done"), endpoint).accepted)
         assertEquals("completed", store.report("done")?.status)
         assertEquals("done", PhoneSyncStore(app, db).load().single().taskId)
     }
@@ -181,7 +272,7 @@ class ReportOriginTest {
         assertTrue(store.saveDispatch("local", task).accepted)
         val confirmed = StepCompletePayload("first", 1, confirmed = true, assetCode = "A-1")
         assertTrue(store.markStepComplete("local", confirmed).accepted)
-        assertFalse(store.confirmServerReturn("local", endpoint).accepted)
+        assertFalse(store.confirmServerReturn(receipt("local"), endpoint).accepted)
         assertTrue(store.requestReturn("local", "设备错误").accepted)
         assertEquals("设备错误", store.returnedReason("local"))
         assertEquals(1, store.report("local")?.completedStepCount)

@@ -40,6 +40,18 @@ internal object ReportOrigin {
         url.userInfo == null && url.query == null && url.ref == null
 }
 
+/** Only a returned receipt from the issuing service can finalize a remote return. */
+internal data class ServerReturn(val taskId: String, val reason: String, val actor: String, val at: String) {
+    fun checked(expectedId: String): ServerReturn {
+        require(taskId == expectedId && reason.isNotBlank() && reason.codePointCount(0, reason.length) <= 200)
+        require(actor.isNotBlank() && '\u0000' !in actor && '\u0000' !in reason)
+        com.inspection.demo.protocol.ProtocolCodec.checkInstant(at)
+        return this
+    }
+}
+
+internal data class TaskReceipt(val status: String, val returned: ServerReturn?)
+
 /** Server mode: keep evidence queued until JSON, every photo and final receipt succeed. */
 internal object InspectionServerClient {
     private val safeId = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -157,7 +169,7 @@ internal object InspectionServerClient {
     suspend fun taskStatus(
         endpoint: String, token: String, taskId: String, returnReason: String? = null,
         enforceHttps: Boolean = true,
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<TaskReceipt> = withContext(Dispatchers.IO) {
         runCatching {
             require(safeId.matches(taskId) && token.isNotBlank())
             val base = reportEndpoint(endpoint, enforceHttps).removeSuffix("/reports") + "/tasks/$taskId"
@@ -168,13 +180,18 @@ internal object InspectionServerClient {
                 request("$base/return", token, "POST", "application/json",
                     Gson().toJson(mapOf("reason" to returnReason)).toByteArray(), readReply = true)
             }
+            if (result is ReportUploadResult.Retry) throw java.io.IOException(result.reason)
             check(result is ReportUploadResult.Success) { failureReason(result) }
             val reply = JsonParser.parseString(body).asJsonObject
-            check(reply.get("id")?.asString == taskId) { "退单回执编号不一致" }
-            val status = reply.get("status").asString
+            fun field(name: String): String = reply.getAsJsonPrimitive(name).also { check(it.isString) }.asString
+            check(field("id") == taskId) { "退单回执编号不一致" }
+            val status = field("status")
             check(status in setOf("queued", "received", "completed", "returned"))
             check(returnReason == null || status == "returned") { "服务器尚未确认退单" }
-            status
+            val returned = if (status == "returned") ServerReturn(
+                taskId, field("return_reason"), field("returned_by"), field("returned_at"),
+            ).checked(taskId) else null
+            TaskReceipt(status, returned)
         }
     }
 
@@ -209,7 +226,7 @@ internal object InspectionServerClient {
             val result = when (ReportSyncPolicy.classifyHttpStatus(status)) {
                 ReportSyncPolicy.Disposition.SUCCESS -> ReportUploadResult.Success
                 ReportSyncPolicy.Disposition.RETRY -> ReportUploadResult.Retry("HTTP $status")
-                ReportSyncPolicy.Disposition.REJECT -> ReportUploadResult.PermanentFailure("HTTP $status")
+                ReportSyncPolicy.Disposition.REJECT -> ReportUploadResult.PermanentFailure("HTTP $status", status)
             }
             result to body
         } finally { connection.disconnect() }
