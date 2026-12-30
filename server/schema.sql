@@ -54,3 +54,41 @@ BEGIN
         INSERT INTO schema_migrations(version) VALUES (2);
     END IF;
 END $$;
+
+-- Separate an employee's identity from the physical terminal. Historical
+-- assignments retain a NULL employee_id and never become personal records
+-- by matching a display name or a device ID.
+CREATE TABLE IF NOT EXISTS employees (
+    id text PRIMARY KEY, name text NOT NULL, enabled boolean NOT NULL DEFAULT true,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS terminals (
+    id text PRIMARY KEY, name text NOT NULL, enabled boolean NOT NULL DEFAULT true,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS pairing_codes (
+    device_id text PRIMARY KEY REFERENCES terminals(id), employee_id text NOT NULL REFERENCES employees(id),
+    digest text NOT NULL, expires_at timestamptz NOT NULL, attempts integer NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS employee_sessions (
+    device_id text PRIMARY KEY REFERENCES terminals(id), employee_id text NOT NULL REFERENCES employees(id),
+    token_digest text NOT NULL UNIQUE, expires_at timestamptz NOT NULL
+);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM schema_migrations WHERE version = 3) THEN
+        ALTER TABLE tasks
+            ADD COLUMN employee_id text REFERENCES employees(id),
+            ADD COLUMN completed_steps integer NOT NULL DEFAULT 0 CHECK (completed_steps >= 0),
+            ADD COLUMN progress_at timestamptz,
+            ADD COLUMN return_requested_at timestamptz,
+            ADD COLUMN return_requested_by text,
+            ADD COLUMN requested_reason text,
+            ADD COLUMN return_rejected_at timestamptz,
+            ADD COLUMN rejection_reason text;
+        UPDATE tasks SET completed_steps = jsonb_array_length(envelope->'payload'->'steps')
+            WHERE status='completed' AND jsonb_typeof(envelope->'payload'->'steps')='array';
+        INSERT INTO schema_migrations(version) VALUES (3);
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS employee_assignments ON tasks(employee_id,device_id,created_at DESC);

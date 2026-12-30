@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
-import hmac
+import re
 import io
 import json
 import logging
@@ -16,6 +16,8 @@ import warnings
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
@@ -24,6 +26,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError, WrapValidator
 
+from .access import Access, Progress, require_active, validate_session, visible
 from .models import Asset, DispatchRequest, Report, ReportSnapshot, Step, TaskReturn, Template
 
 DispatchBody = Annotated[DispatchRequest, WrapValidator(DispatchRequest.decode_for_lookup)]
@@ -41,11 +44,13 @@ class Settings:
     admin_token: str
     device_token: str
     device_id: str = "phone-01"
+    managed_only: bool = False
 
     @classmethod
     def from_env(cls):
         return cls(os.environ["DATABASE_URL"], Path(os.environ.get("PHOTO_ROOT", "/data/photos")),
-                   os.environ["ADMIN_TOKEN"], os.environ["DEVICE_TOKEN"], os.environ.get("DEVICE_ID", "phone-01"))
+                   os.environ["ADMIN_TOKEN"], os.environ["DEVICE_TOKEN"], os.environ.get("DEVICE_ID", "phone-01"),
+                   os.environ.get("INSPECTION_MANAGED", "0") != "0")
 
 
 def canonical(value):
@@ -56,6 +61,9 @@ def create_app(settings: Settings | None = None):
     settings = settings or Settings.from_env()
     if min(len(settings.admin_token), len(settings.device_token)) < 32 or settings.admin_token == settings.device_token:
         raise ValueError("管理员和终端必须使用不同的随机令牌（至少 32 字符）")
+
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", settings.device_id) or settings.device_id == "admin":
+        raise ValueError("终端编号无效或与管理员冲突")
 
     def db():
         return psycopg.connect(settings.database_url, row_factory=dict_row, connect_timeout=5)
@@ -79,21 +87,16 @@ def create_app(settings: Settings | None = None):
     app = FastAPI(title="巡检服务器", version="1.0.0", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
 
-    def principal(authorization: str = Header(default="")):
-        candidate = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
-        if hmac.compare_digest(candidate.encode(), settings.admin_token.encode()):
-            return "admin"
-        if hmac.compare_digest(candidate.encode(), settings.device_token.encode()):
-            return settings.device_id
-        raise HTTPException(401, "缺少或无效的访问令牌", headers={"WWW-Authenticate": "Bearer"})
+    access = Access(settings, db)
+    principal = access.identify
 
     def admin(actor=Depends(principal)):
-        if actor != "admin":
+        if not actor.administrator:
             raise HTTPException(403, "需要管理员权限")
         return actor
 
     def device(actor=Depends(principal)):
-        if actor == "admin":
+        if actor.administrator:
             raise HTTPException(403, "请使用终端令牌")
         return actor
 
@@ -115,17 +118,28 @@ def create_app(settings: Settings | None = None):
         response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' blob:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         return response
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(request, error):
+        # A malformed sign-in body may still contain a working code or credential.
+        if request.url.path.rstrip("/") == "/api/inspection/sessions":
+            return JSONResponse({"detail": "请核对终端编号和八位登录码"}, status_code=422)
+        return await request_validation_exception_handler(request, error)
+
     @app.exception_handler(psycopg.OperationalError)
     async def unavailable(_request, _error):
         log.error("Database unavailable")
         return JSONResponse({"detail": "数据库暂不可用，请重试"}, status_code=503)
 
     def audit(conn, actor, task_id, action):
-        conn.execute("INSERT INTO audit_events(actor,task_id,action) VALUES(%s,%s,%s)", (actor, task_id, action))
+        conn.execute("INSERT INTO audit_events(actor,task_id,action) VALUES(%s,%s,%s)", (actor.label, task_id, action))
+
+    access.routes(app, admin, audit)
 
     def owned_report(conn, task_id, actor, lock=False):
-        row = conn.execute("SELECT * FROM reports WHERE task_id=%s" + (" FOR UPDATE" if lock else ""), (task_id,)).fetchone()
-        if not row or (actor != "admin" and row["device_id"] != actor):
+        validate_session(conn, actor, lock=lock)
+        row = conn.execute("""SELECT r.*,t.employee_id FROM reports r LEFT JOIN tasks t ON t.id=r.task_id
+                           WHERE r.task_id=%s""" + (" FOR UPDATE OF r" if lock else ""), (task_id,)).fetchone()
+        if not row or not visible(actor, row):
             raise HTTPException(404, "报告不存在")
         return row
 
@@ -141,7 +155,7 @@ def create_app(settings: Settings | None = None):
         return {"status": "ok"}
 
     @app.get("/api/inspection/catalog")
-    def catalog(_actor=Depends(principal)):
+    def catalog(_actor=Depends(admin)):
         with db() as conn:
             rows = conn.execute("SELECT kind,payload FROM catalog ORDER BY id").fetchall()
         return {"templates": [r["payload"] for r in rows if r["kind"] == "template"],
@@ -149,8 +163,9 @@ def create_app(settings: Settings | None = None):
 
     @app.post("/api/inspection/tasks")
     def dispatch(body: DispatchBody, response: Response, actor=Depends(admin)):
-        if body.deviceId != settings.device_id:
-            raise HTTPException(422, "未配置该终端")
+        personal = body.deviceId != settings.device_id
+        if settings.managed_only and not personal:
+            raise HTTPException(422, "请选择已登记的员工终端")
         with db() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (body.deviceId,))
             # File imports and server dispatch share an ID namespace, including in races.
@@ -167,6 +182,8 @@ def create_app(settings: Settings | None = None):
                 raise HTTPException(409, "同一任务编号的下发内容不一致")
             if conn.execute("SELECT 1 FROM reports WHERE task_id=%s", (body.taskId,)).fetchone():
                 raise HTTPException(409, "任务编号已被离线报告占用")
+            if personal and require_active(conn, body.assignee.id, body.deviceId) != body.assignee.name:
+                raise HTTPException(422, "员工姓名与登记编号不匹配")
             if conn.execute("SELECT 1 FROM tasks WHERE device_id=%s AND status IN ('queued','received')", (body.deviceId,)).fetchone():
                 raise HTTPException(409, "终端已有未完成任务")
             template_row = conn.execute("SELECT payload FROM catalog WHERE kind='template' AND id=%s", (body.templateId,)).fetchone()
@@ -195,7 +212,8 @@ def create_app(settings: Settings | None = None):
             envelope = {"type": "task.dispatch", "version": 1, "messageId": str(uuid.uuid4()),
                         "commandId": f"cmd-dispatch-{body.taskId}", "taskId": body.taskId,
                         "sentAt": datetime.now(timezone.utc).isoformat(), "deviceId": body.deviceId, "payload": payload}
-            conn.execute("INSERT INTO tasks(id,device_id,request,envelope) VALUES(%s,%s,%s,%s)", (body.taskId, body.deviceId, Jsonb(request_data), Jsonb(envelope)))
+            conn.execute("INSERT INTO tasks(id,device_id,employee_id,request,envelope) VALUES(%s,%s,%s,%s,%s)",
+                         (body.taskId, body.deviceId, body.assignee.id if personal else None, Jsonb(request_data), Jsonb(envelope)))
             audit(conn, actor, body.taskId, "task.dispatched")
             response.status_code = 201
             return envelope
@@ -203,22 +221,26 @@ def create_app(settings: Settings | None = None):
     @app.get("/api/inspection/tasks")
     def tasks(_actor=Depends(admin), limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0)):
         with db() as conn:
-            return conn.execute("SELECT id,device_id,status,created_at,received_at,completed_at,returned_at,returned_by,return_reason,envelope FROM tasks ORDER BY created_at DESC LIMIT %s OFFSET %s", (limit, offset)).fetchall()
+            return conn.execute("""SELECT id,device_id,employee_id,status,created_at,received_at,completed_at,
+                 completed_steps,progress_at,return_requested_at,return_requested_by,requested_reason,
+                 return_rejected_at,rejection_reason,returned_at,returned_by,return_reason,envelope
+                 FROM tasks ORDER BY created_at DESC LIMIT %s OFFSET %s""", (limit, offset)).fetchall()
 
     @app.get("/api/inspection/tasks/next")
     def next_task(actor=Depends(device)):
         # Keep returning the same task until its full report is archived.
         # A lost response or phone restart must not consume a queued task.
         with db() as conn:
-            task = conn.execute("SELECT envelope FROM tasks WHERE device_id=%s AND status IN ('queued','received') ORDER BY created_at LIMIT 1", (actor,)).fetchone()
+            validate_session(conn, actor)
+            task = conn.execute("""SELECT envelope FROM tasks WHERE device_id=%s
+                AND employee_id IS NOT DISTINCT FROM %s AND status IN ('queued','received')
+                ORDER BY created_at LIMIT 1""", (actor.device, actor.employee)).fetchone()
         return task["envelope"] if task else Response(status_code=204)
 
     @app.post("/api/inspection/tasks/{task_id}/ack")
     def ack(task_id: str, actor=Depends(device)):
         with db() as conn:
-            task = conn.execute("SELECT * FROM tasks WHERE id=%s AND device_id=%s FOR UPDATE", (task_id, actor)).fetchone()
-            if not task:
-                raise HTTPException(404, "任务不存在")
+            task = task_receipt(conn, task_id, actor, lock=True)
             if task["status"] == "returned":
                 raise HTTPException(409, "任务已退回")
             if task["status"] == "queued":
@@ -227,9 +249,12 @@ def create_app(settings: Settings | None = None):
         return {"accepted": True}
 
     def task_receipt(conn, task_id, actor, *, lock=False):
-        task = conn.execute("SELECT id,device_id,status,returned_at,returned_by,return_reason FROM tasks WHERE id=%s"
+        validate_session(conn, actor)
+        task = conn.execute("""SELECT id,device_id,employee_id,status,returned_at,returned_by,return_reason,
+                               return_requested_at,return_requested_by,requested_reason,return_rejected_at,
+                               rejection_reason,completed_steps,progress_at FROM tasks WHERE id=%s"""
                             + (" FOR UPDATE" if lock else ""), (task_id,)).fetchone()
-        if not task or (actor != "admin" and task["device_id"] != actor):
+        if not task or not visible(actor, task):
             raise HTTPException(404, "任务不存在")
         return task
 
@@ -238,12 +263,56 @@ def create_app(settings: Settings | None = None):
         with db() as conn:
             return task_receipt(conn, task_id, actor)
 
+    @app.post("/api/inspection/tasks/{task_id}/progress")
+    def progress(task_id: str, body: Progress, actor=Depends(device)):
+        with db() as conn:
+            task = task_receipt(conn, task_id, actor, lock=True)
+            if task["status"] != "received":
+                raise HTTPException(409, "请先领取仍在执行的任务")
+            steps = conn.execute("SELECT envelope->'payload'->'steps' AS steps FROM tasks WHERE id=%s",
+                                 (task_id,)).fetchone()["steps"]
+            n = body.completedSteps
+            if n > len(steps) or (steps[n-1]["id"] if n else None) != body.lastStepId:
+                raise HTTPException(422, "进度与任务步骤不符")
+            # Delayed retries never roll back progress. No terminal decision here.
+            if n > task["completed_steps"]:
+                conn.execute("UPDATE tasks SET completed_steps=%s,progress_at=now() WHERE id=%s", (n, task_id))
+                audit(conn, actor, task_id, f"progress:{n}")
+            return task_receipt(conn, task_id, actor)
+
+    @app.post("/api/inspection/tasks/{task_id}/return-request")
+    def request_return(task_id: str, body: TaskReturn, actor=Depends(device)):
+        with db() as conn:
+            task = task_receipt(conn, task_id, actor, lock=True)
+            if task["status"] not in ("queued", "received"):
+                raise HTTPException(409, "任务已结束")
+            if not task["return_requested_at"] or task["return_rejected_at"]:
+                conn.execute("""UPDATE tasks SET return_requested_at=now(),return_requested_by=%s,
+                                requested_reason=%s,return_rejected_at=NULL,rejection_reason=NULL WHERE id=%s""",
+                             (actor.label, body.reason, task_id))
+                audit(conn, actor, task_id, "task.return_requested")
+            return task_receipt(conn, task_id, actor)
+
+    @app.post("/api/inspection/tasks/{task_id}/reject-return")
+    def reject_return(task_id: str, body: TaskReturn, actor=Depends(admin)):
+        with db() as conn:
+            task = task_receipt(conn, task_id, actor, lock=True)
+            if task["status"] not in ("queued", "received") or not task["return_requested_at"]:
+                raise HTTPException(409, "没有待处理的申请")
+            if not task["return_rejected_at"]:
+                conn.execute("UPDATE tasks SET return_rejected_at=now(),rejection_reason=%s WHERE id=%s",
+                             (body.reason, task_id))
+                audit(conn, actor, task_id, "task.return_rejected")
+            return task_receipt(conn, task_id, actor)
+
     @app.post("/api/inspection/tasks/{task_id}/return")
     def return_task(task_id: str, body: TaskReturn, actor=Depends(principal)):
         with db() as conn:
+            if actor.employee:
+                raise HTTPException(403, "员工只能申请退回，需管理员确认")
             # Use the same lock order as dispatch. Serialize against the first
             # report, each photo and finalization, also before a report exists.
-            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (settings.device_id,))
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (task_receipt(conn, task_id, actor)["device_id"],))
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (task_id,))
             task = task_receipt(conn, task_id, actor, lock=True)
             if task["status"] == "returned":
@@ -254,7 +323,7 @@ def create_app(settings: Settings | None = None):
             if report and report["device_id"] != task["device_id"]:
                 raise HTTPException(409, "任务和报告的终端不匹配")
             conn.execute("""UPDATE tasks SET status='returned',returned_at=now(),returned_by=%s,return_reason=%s
-                            WHERE id=%s""", (actor, body.reason, task_id))
+                            WHERE id=%s""", (actor.label, body.reason, task_id))
             if report:
                 conn.execute("UPDATE reports SET state='returned' WHERE task_id=%s", (task_id,))
             audit(conn, actor, task_id, "task.returned")
@@ -305,12 +374,12 @@ def create_app(settings: Settings | None = None):
                 raise HTTPException(422, "检查项、阈值或证据要求与目录不符")
 
     def check_dispatch_snapshot(conn, data, actor, *, first_receipt=False):
-        task = conn.execute("SELECT device_id,envelope FROM tasks WHERE id=%s", (data["taskId"],)).fetchone()
+        task = conn.execute("SELECT device_id,employee_id,envelope FROM tasks WHERE id=%s", (data["taskId"],)).fetchone()
         if not task:
             if first_receipt:
                 check_import_catalog(conn, data)
             return
-        if task["device_id"] != actor:
+        if not visible(actor, task):
             raise HTTPException(403, "任务不属于该终端")
         snapshot = task["envelope"]["payload"]
         if (any(data.get(k) != snapshot.get(k) for k in ("template", "asset", "assignee", "schedule"))
@@ -325,10 +394,19 @@ def create_app(settings: Settings | None = None):
         digest = hashlib.sha256(canonical(data)).hexdigest()
         with db() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (body.taskId,))
-            if conn.execute("SELECT 1 FROM tasks WHERE id=%s AND status='returned'", (body.taskId,)).fetchone():
+            if actor.employee:
+                assignment = task_receipt(conn, body.taskId, actor, lock=True)
+                if assignment["status"] == "queued":
+                    raise HTTPException(409, "任务尚未确认领取")
+            else:
+                assignment = conn.execute("SELECT status,employee_id,device_id FROM tasks WHERE id=%s",
+                                          (body.taskId,)).fetchone()
+                if assignment and assignment["employee_id"] is not None:
+                    raise HTTPException(403, "任务不属于该终端")
+            if assignment and assignment["status"] == "returned":
                 raise HTTPException(409, "任务已退回，不再接收报告")
             previous = conn.execute("SELECT * FROM reports WHERE task_id=%s", (body.taskId,)).fetchone()
-            if previous and previous["device_id"] == actor and previous["digest"] == digest:
+            if previous and previous["device_id"] == actor.device and previous["digest"] == digest:
                 return receipt(conn, body.taskId)
             if body._strict_errors:
                 raise HTTPException(422, body._strict_errors)
@@ -341,7 +419,7 @@ def create_app(settings: Settings | None = None):
                 Report.model_validate(data)
             except ValidationError as exc:
                 raise HTTPException(422, exc.errors(include_input=False, include_context=False, include_url=False)) from None
-            conn.execute("INSERT INTO reports(task_id,device_id,payload,digest) VALUES(%s,%s,%s,%s)", (body.taskId, actor, Jsonb(data), digest))
+            conn.execute("INSERT INTO reports(task_id,device_id,payload,digest) VALUES(%s,%s,%s,%s)", (body.taskId, actor.device, Jsonb(data), digest))
             for item in body.steps:
                 for photo in item.photos:
                     conn.execute("INSERT INTO photos(task_id,photo_id,step_id,metadata) VALUES(%s,%s,%s,%s)", (body.taskId, photo.photoId, photo.stepId, Jsonb(photo.model_dump())))
@@ -420,6 +498,10 @@ def create_app(settings: Settings | None = None):
     def finalize(task_id: str, actor=Depends(device)):
         with db() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (task_id,))
+            if actor.employee:
+                task = task_receipt(conn, task_id, actor, lock=True)
+                if task["return_requested_at"] and not task["return_rejected_at"] and task["status"] == "received":
+                    raise HTTPException(409, "退单申请待管理员审批")
             row = owned_report(conn, task_id, actor, lock=True)
             if row["state"] == "returned":
                 raise HTTPException(409, "任务已退回，无法归档")
@@ -432,7 +514,7 @@ def create_app(settings: Settings | None = None):
                 # Detect ID collisions that predate the shared dispatch/import lock.
                 check_dispatch_snapshot(conn, row["payload"], actor)
                 conn.execute("UPDATE reports SET state='complete',finalized_at=now() WHERE task_id=%s", (task_id,))
-                conn.execute("UPDATE tasks SET status='completed',completed_at=now() WHERE id=%s", (task_id,))
+                conn.execute("UPDATE tasks SET status='completed',completed_at=now(),completed_steps=jsonb_array_length(envelope->'payload'->'steps') WHERE id=%s", (task_id,))
                 audit(conn, actor, task_id, "report.finalized")
             return receipt(conn, task_id)
 
@@ -452,7 +534,7 @@ def create_app(settings: Settings | None = None):
             # Bind state, missing photos and audit history to one committed snapshot.
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             row = owned_report(conn, task_id, actor)
-            return {**receipt(conn, task_id), "report": row["payload"], "events": conn.execute("SELECT action,occurred_at FROM audit_events WHERE task_id=%s ORDER BY id", (task_id,)).fetchall()}
+            return {**receipt(conn, task_id), "report": row["payload"], "events": conn.execute("SELECT actor,action,occurred_at FROM audit_events WHERE task_id=%s ORDER BY id", (task_id,)).fetchall()}
 
     @app.get("/api/inspection/reports/{task_id}/photos/{photo_id}")
     def download_photo(task_id: str, photo_id: str, actor=Depends(principal)):

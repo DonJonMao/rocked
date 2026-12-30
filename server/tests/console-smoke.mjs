@@ -1,25 +1,23 @@
-/* global document, window, console */
+/* global document, window, console, process */
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import { chromium } from '@playwright/test';
+import { consoleTest } from './console-test.mjs';
 
-// Test only against this deployment; all created records are explicitly labelled simulated.
-const env = Object.fromEntries((await fs.readFile('deploy/.env', 'utf8')).trim().split('\n').map(line => line.split(/=(.*)/s).slice(0, 2)));
-const browser = await chromium.launch();
-const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
+const deviceToken = (await fs.readFile(process.env.GLASS_TEST_DEVICE_FILE, 'utf8')).trim();
+const { base: origin, admin, folder, browser } = await consoleTest();
+const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 const page = await context.newPage();
 const errors = [];
 page.on('pageerror', error => errors.push(error.message));
-await fs.mkdir('artifacts/screenshots/server', { recursive: true });
 try {
-  await page.goto('https://127.0.0.1:8443');
-  await page.getByLabel('管理员访问令牌').fill(env.ADMIN_TOKEN);
+  await page.goto(origin);
+  await page.getByLabel('管理员访问令牌').fill(admin);
   await page.getByRole('button', { name: '连接', exact: true }).click();
   await page.locator('#workspace').waitFor({ state: 'visible' });
   for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
     await page.setViewportSize({ width, height });
-    await page.screenshot({ path: `artifacts/screenshots/server/${width}-console.png`, fullPage: true });
+    await page.screenshot({ path: `${folder}/${width}-console.png`, fullPage: true });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   }
   await page.getByLabel('巡检模板').selectOption('ahu');
@@ -32,8 +30,8 @@ try {
   await page.getByLabel('执行人').fill('管理台模拟联调（非真机记录）');
   await page.getByRole('button', { name: '下发到手机', exact: true }).click();
   await page.getByRole('status').filter({ hasText: '任务已保存到服务器' }).waitFor();
-  const device = { Authorization: `Bearer ${env.DEVICE_TOKEN}` };
-  const base = 'https://127.0.0.1:8443/api/inspection';
+  const device = { Authorization: `Bearer ${deviceToken}` };
+  const base = origin + '/api/inspection';
   const taskResponse = await context.request.get(`${base}/tasks/next`, { headers: device });
   assert.equal(taskResponse.status(), 200);
   const task = await taskResponse.json();
@@ -69,7 +67,7 @@ try {
   await page.getByRole('button', { name: '导出 JSON' }).click();
   const download = await downloadPromise;
   assert.equal(download.suggestedFilename(), `${task.taskId}.json`);
-  await page.screenshot({ path: 'artifacts/screenshots/server/completed-report.png', fullPage: true });
+  await page.screenshot({ path: `${folder}/completed-report.png`, fullPage: true });
   await page.reload();
   await page.locator('#workspace').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#reports tr').filter({ hasText: task.taskId }).count(), 1);

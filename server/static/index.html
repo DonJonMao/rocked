@@ -1,29 +1,115 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>智能穿戴巡检 · 服务器管理台</title><link rel="stylesheet" href="/console.css"><script type="module" src="/console.js"></script></head>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>智能穿戴巡检 · 服务器管理台</title>
+  <link rel="stylesheet" href="/console.css">
+  <script type="module" src="/console.js"></script>
+</head>
 <body>
-<header><div><h1>智能穿戴巡检</h1><p>服务器管理台 · 任务下发与现场记录归档</p></div><span id="connection" role="status">尚未连接</span></header>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 40 40" width="38" height="38" fill="none" aria-hidden="true"><rect width="40" height="40" rx="10" fill="#1357b4"/><path d="m20 7 11 5v7c0 7-6 12-11 14-5-2-11-7-11-14v-7z" stroke="white" stroke-width="2"/><path d="m14 20 4 4 8-9" stroke="#98e8ff" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <h1>智能穿戴巡检 <span>管理台</span></h1>
+  </div>
+  <span id="connection" role="status">尚未连接</span>
+</header>
 <main>
-<section id="login"><h2>连接服务器</h2><form id="login-form"><label>管理员访问令牌<input id="token" type="password" autocomplete="off" required></label><button>连接</button></form><p>使用部署时生成的管理员令牌。终端令牌仅用于手机领取任务和上传记录。</p></section>
-<p id="notice" role="status"></p>
-<div id="workspace" hidden>
-<nav><button id="refresh" class="secondary">刷新记录</button><button id="logout" class="secondary">退出</button><span>每 10 秒更新服务器记录</span></nav>
-<div class="layout">
-<section><h2>下发巡检任务</h2><form id="dispatch-form">
-<label>巡检模板<select id="template" required></select></label>
-<label>巡检对象<select id="asset" required></select></label>
-<label>执行人<input id="assignee" placeholder="填写现场执行人姓名" maxlength="100" required></label>
-<div class="pair"><label>巡检日期<input id="date" type="date" required></label>
-<label>计划时段<select id="slot" required></select></label>
-<label hidden>计划时段<input id="custom-slot" type="time" required disabled></label></div>
-<label>班次<select id="shift" required><option>白班</option><option>夜班</option></select></label>
-<p id="template-summary"></p><button id="dispatch-submit">下发到手机</button>
-<p>手机点击“领取服务器任务”，连接眼镜后开始巡检。每个手机同时执行一个任务。</p>
-</form></section>
-<section><h2>任务记录</h2><p>“手机已领取”表示任务已存入手机；完成归档需要报告与全部照片到达服务器。</p><div class="table-wrap"><table><thead><tr><th>任务 / 对象</th><th>执行人</th><th>状态</th><th>创建时间</th></tr></thead><tbody id="tasks"></tbody></table></div></section>
-</div>
-<section><h2>巡检报告</h2><p>照片上传未完成的报告会显示“等待照片”，不会计为已归档。列表展示最近 100 条记录。</p><div class="table-wrap"><table><thead><tr><th>任务 / 对象</th><th>执行人</th><th>归档状态</th><th>照片</th><th>异常 / 特殊状态</th><th>操作</th></tr></thead><tbody id="reports"></tbody></table></div></section>
-<section id="report" hidden><div class="report-actions"><button id="close-report" class="secondary">关闭报告</button><button id="export-report" class="secondary">导出 JSON</button><button id="print-report">打印报告</button></div><div id="report-content"></div></section>
-</div>
-</main><footer>眼镜负责采集 · 手机负责传输与离线缓存 · 服务器保存任务、报告和照片</footer>
-</body></html>
+  <section id="login">
+    <h2>管理员登录</h2>
+    <p>在这里分配巡检任务、管理终端并核对现场报告。</p>
+    <form id="login-form">
+      <label>管理员访问令牌<input id="token" type="password" autocomplete="off" placeholder="输入本服务的管理员令牌" required></label>
+      <button>连接</button>
+    </form>
+    <p>员工请在眼镜端使用当班登录码。管理员令牌仅用于此管理台。</p>
+  </section>
+  <p id="notice" role="status"></p>
+  <div id="workspace" hidden>
+    <nav aria-label="管理台">
+      <div class="tabs">
+        <button data-tab="operations" aria-pressed="true">任务与报告</button>
+        <button data-tab="roster" aria-pressed="false">员工与终端</button>
+        <button data-tab="audit" aria-pressed="false">操作记录</button>
+      </div>
+      <div class="tools">
+        <button id="refresh" class="secondary">刷新记录</button>
+        <button id="logout" class="secondary">退出</button>
+      </div>
+    </nav>
+    <div id="operations">
+      <div class="layout">
+        <section><h2>下发巡检任务</h2>
+          <form id="dispatch-form">
+            <label>巡检模板<select id="template" required></select></label>
+            <label>巡检对象<select id="asset" required></select></label>
+            <label>接收终端<select id="target-device" required></select></label>
+            <label id="legacy-name">执行人<input id="assignee" placeholder="填写现场执行人姓名" maxlength="100" required></label>
+            <label hidden id="managed-name">指派员工<select id="task-employee" required disabled></select></label>
+            <div class="pair">
+              <label>巡检日期<input id="date" type="date" required></label>
+              <label>计划时段<select id="slot" required></select></label>
+              <label hidden>计划时段<input id="custom-slot" type="time" required disabled></label>
+            </div>
+            <label>班次<select id="shift" required><option>白班</option><option>夜班</option></select></label>
+            <p id="template-summary"></p><button id="dispatch-submit">下发任务</button>
+            <p id="dispatch-help"></p>
+          </form>
+        </section>
+        <section><h2>任务记录</h2>
+          <p>每 10 秒刷新一次。终端提交的进度仅供跟踪，完整报告和照片通过校验后才归档。</p>
+          <div class="table-wrap"><table><thead><tr><th>任务 / 对象</th><th>执行人 / 终端</th><th>状态与进度</th><th>创建时间</th></tr></thead><tbody id="tasks"></tbody></table></div>
+        </section>
+      </div>
+      <section><h2>巡检报告</h2>
+        <p>展示最近 100 份报告。等待照片的记录尚未完成归档。</p>
+        <div class="table-wrap"><table><thead><tr><th>任务 / 对象</th><th>执行人</th><th>归档状态</th><th>照片</th><th>异常 / 特殊状态</th><th>操作</th></tr></thead><tbody id="reports"></tbody></table></div>
+      </section>
+    </div>
+    <div id="roster" hidden>
+      <section>
+        <h2>签发当班登录码</h2>
+        <p>首次使用请先登记员工和终端。核对现场佩戴人及眼镜显示的终端编号后，将一次性登录码交给本人。</p>
+        <form id="pair-form" class="row-form">
+          <label>登录员工<select id="pair-employee" required></select></label>
+          <label>登录终端<select id="pair-device" required></select></label>
+          <button>签发登录码</button>
+        </form>
+        <div id="pair-result" hidden role="status">
+          <span id="pair-summary"></span><strong id="pair-code"></strong>
+          <span>5 分钟内有效，仅可使用一次。登录成功后该终端的上一班会话失效。</span>
+          <button type="button" class="secondary" id="hide-code">隐藏</button>
+        </div>
+      </section>
+      <div class="roster-grid">
+        <section>
+          <h2>员工登记</h2>
+          <form id="employees-form" class="row-form">
+            <label>工号<input name="id" maxlength="128" required placeholder="如 E001"></label>
+            <label>员工姓名<input name="name" maxlength="80" required placeholder="填写姓名"></label><button>登记员工</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>姓名 / 工号</th><th>状态</th><th>操作</th></tr></thead><tbody id="employees"></tbody></table></div>
+        </section>
+        <section>
+          <h2>终端登记</h2>
+          <form id="terminals-form" class="row-form">
+            <label>终端编号<input name="id" maxlength="128" required placeholder="按设备屏幕填写"></label>
+            <label>终端名称<input name="name" maxlength="80" required placeholder="如 1 号眼镜"></label><button>登记终端</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>名称 / 编号</th><th>当班员工</th><th>状态</th><th>操作</th></tr></thead><tbody id="terminals"></tbody></table></div>
+        </section>
+      </div>
+    </div>
+    <section id="audit" hidden>
+      <h2>操作记录</h2><p>最近 200 次操作，按服务器时间倒序排列。</p>
+      <div class="table-wrap"><table><thead><tr><th>时间</th><th>操作人 / 终端</th><th>操作</th><th>对象</th></tr></thead><tbody id="audit-body"></tbody></table></div>
+    </section>
+    <section id="report" hidden>
+      <div class="report-actions"><button id="close-report" class="secondary">关闭报告</button><button id="export-report" class="secondary">导出 JSON</button><button id="print-report">打印报告</button></div><div id="report-content"></div>
+    </section>
+  </div>
+</main>
+<footer>智能穿戴巡检 · 服务器管理台</footer>
+</body>
+</html>

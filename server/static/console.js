@@ -1,17 +1,31 @@
+import { setupRoster } from './roster.js';
+
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem('rocked-admin') || '';
 let catalog;
 let reportView;
 let dispatchId;
+let dispatchBody;
+const tabs = setupRoster({ $, api, node, message, time, closeReport, refresh, events: getEventNames() });
+
+function getEventNames() {
+  return {
+    'task.dispatched': '已下发', 'task.received': '已领取', 'report.received': '收到报告',
+    'report.finalized': '已归档', 'photo.stored': '保存照片', 'task.returned': '管理员已退单',
+    'task.return_requested': '申请退单', 'task.return_rejected': '驳回申请', progress: '已完成步骤',
+    'session.created': '员工登录', 'session.closed': '退出登录', 'pairing.issued': '签发登录码',
+    'access.registered': '登记', 'access.disabled': '停用', 'access.enabled': '启用',
+  };
+}
 
 // The same unresolved POST must retain its idempotency key. Only a confirmed
 // response or a server-side terminal record retires that key.
 function observeDispatch(task) {
   if (task.id === dispatchId && ['returned', 'completed'].includes(task.status)) dispatchId = undefined;
 }
-const states = { returned: '已退回 · 未归档', queued: '等待手机领取', received: '手机已领取', completed: '已完成归档', awaiting_photos: '等待照片 / 确认', complete: '已归档' };
+const states = { returned: '已退回 · 未归档', queued: '等待领取', received: '已领取', completed: '已完成归档', awaiting_photos: '等待照片 / 确认', complete: '已归档' };
 const results = { normal: '正常', abnormal: '异常', shutdown: '停机', standby: '待机', not_applicable: '不涉及' };
-const events = { 'task.returned': '已退单并保留原记录', 'task.dispatched': '任务已下发', 'task.received': '手机已领取任务', 'report.received': '报告已接收', 'report.finalized': '报告与照片已完整归档' };
+const events = getEventNames();
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -44,7 +58,7 @@ function selectTemplate() {
   options($('slot'), slots.map(v => [v, v]));
   $('slot').parentElement.hidden = $('slot').disabled = !slots.length;
   $('custom-slot').parentElement.hidden = $('custom-slot').disabled = !!slots.length;
-  $('template-summary').textContent = `${template.steps.length} 个步骤 · 模板 v${template.version} · 终端 ${catalog.deviceId}`;
+  $('template-summary').textContent = `${template.steps.length} 个步骤 · 模板 v${template.version}`;
 }
 
 async function returnTask(task) {
@@ -53,19 +67,30 @@ async function returnTask(task) {
   const reason = window.prompt(`退回 ${label}，请填写原因（限 200 字）`);
   if (reason === null) return;
   if (!reason.trim() || reason.trim().length > 200) throw new Error('请填写 1 至 200 字的退单原因');
-  if (!window.confirm(`确认退回 ${label}？已收到的记录及照片将保留，该单无法再归档。请通知现场停止操作并在手机上重新领取。`)) return;
+  if (!window.confirm(`确认退回 ${label}？已收到的记录及照片将保留，该单无法再归档。请通知现场停止操作并在终端同步。`)) return;
   const response = await api(`/tasks/${encodeURIComponent(task.id)}/return`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: reason.trim() }),
   });
   observeDispatch(await response.json());
-  message('服务器已退单，现场手机重新领取后同步退单状态。');
+  message('服务器已退单，终端联网后同步退单状态。');
+  await refresh();
+}
+
+async function rejectReturn(task) {
+  const reason = window.prompt('请填写驳回原因，员工可查看原因并继续巡检');
+  if (reason === null) return;
+  if (!reason.trim() || reason.trim().length > 200) throw new Error('请填写 1 至 200 字的原因');
+  await api('/tasks/' + encodeURIComponent(task.id) + '/reject-return', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: reason.trim() }),
+  });
+  message('已驳回退单申请');
   await refresh();
 }
 
 let refreshId = 0;
 async function refresh() {
   const owner = ++refreshId;
-  const [tasks, reports] = await Promise.all([api('/tasks').then(r => r.json()), api('/reports').then(r => r.json())]);
+  const [tasks, reports] = await Promise.all([api('/tasks').then(r => r.json()), api('/reports').then(r => r.json()), tabs.update()]);
   if (owner !== refreshId) return;
   tasks.forEach(observeDispatch);
   $('tasks').replaceChildren(...tasks.map(task => {
@@ -77,11 +102,24 @@ async function refresh() {
     if (task.status === 'returned') {
       state.append(node('small', `${time(task.returned_at)} · ${task.returned_by} · ${task.return_reason}`));
     } else if (task.status === 'queued' || task.status === 'received') {
-      const button = node('button', '退回任务', 'secondary');
+      if (task.status === 'received') {
+        state.append(node('small', `已报进度 ${task.completed_steps} / ${payload.steps.length}`));
+        if (task.progress_at) state.append(node('small', time(task.progress_at)));
+      }
+      const pending = task.return_requested_at && !task.return_rejected_at;
+      if (pending) {
+        state.append(node('small', '申请退单 · ' + task.requested_reason));
+        const reject = node('button', '驳回申请', 'secondary');
+        reject.onclick = () => rejectReturn(task).catch(message);
+        state.append(reject);
+      } else if (task.return_rejected_at) state.append(node('small', '已驳回 · ' + task.rejection_reason));
+      const button = node('button', pending ? '批准退单' : '退回任务', 'secondary');
       button.onclick = () => returnTask(task).catch(message);
       state.append(button);
     }
-    row.append(title, node('td', payload.assignee.name), state, node('td', time(task.created_at)));
+    const assignee = node('td', payload.assignee.name);
+    assignee.append(node('small', [task.employee_id, task.device_id].filter(Boolean).join(' · ')));
+    row.append(title, assignee, state, node('td', time(task.created_at)));
     return row;
   }));
   $('reports').replaceChildren(...reports.map(report => {
@@ -111,6 +149,7 @@ async function refresh() {
 async function connect() {
   catalog = await api('/catalog').then(r => r.json());
   // Verify administrator scope before displaying the workspace.
+  await tabs.load(catalog.deviceId);
   await refresh();
   sessionStorage.setItem('rocked-admin', token);
   options($('template'), catalog.templates.map(t => [t.id, t.name]));
@@ -130,12 +169,13 @@ $('custom-slot').value = local.toTimeString().slice(0, 5);
 $('date').value = `${local.getFullYear()}-${String(local.getMonth()+1).padStart(2,'0')}-${String(local.getDate()).padStart(2,'0')}`;
 $('dispatch-form').onsubmit = async (event) => {
   event.preventDefault(); $('dispatch-submit').disabled = true;
-  const name = $('assignee').value.trim();
+  const employee = $('assignee').disabled ? tabs.currentEmployee() : null;
+  const name = $('assignee').disabled ? employee?.name : $('assignee').value.trim();
   if (!name) { message('请填写执行人姓名'); $('dispatch-submit').disabled = false; return; }
   const body = { templateId: $('template').value, assetId: $('asset').value,
-    assignee: { id: `worker-${Array.from(new TextEncoder().encode(name)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0,100)}`, name },
+    assignee: employee ? { id: employee.id, name } : { id: `worker-${Array.from(new TextEncoder().encode(name)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0,100)}`, name },
     schedule: { date: $('date').value, timeSlot: $('slot').disabled ? $('custom-slot').value : $('slot').value,
-      shift: $('shift').value }, deviceId: catalog.deviceId };
+      shift: $('shift').value }, deviceId: $('target-device').value };
   try {
     if (dispatchId) {
       // A retry can precede the automatic refresh, or the old task may be off-page.
@@ -145,13 +185,21 @@ $('dispatch-form').onsubmit = async (event) => {
         if (error.status !== 404) throw error;
       }
     }
+    if (dispatchId && dispatchBody !== JSON.stringify(body)) {
+      // Never reuse an unresolved identifier for another terminal, worker or template.
+      throw new Error('上一单回执未确认，请核对任务记录后恢复原表单重试或刷新页面。');
+    }
+    dispatchBody = JSON.stringify(body);
     dispatchId ??= `task-${crypto.randomUUID()}`;
     body.taskId = dispatchId;
     await api('/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     dispatchId = undefined;
-    message('任务已保存到服务器，等待手机领取。');
+    message('任务已保存到服务器，等待终端领取。');
     await refresh();
-  } catch (error) { message(error); } finally { $('dispatch-submit').disabled = false; }
+  } catch (error) {
+    if ([400, 401, 403, 409, 413, 422].includes(error.status)) dispatchId = undefined;
+    message(error);
+  } finally { $('dispatch-submit').disabled = false; }
 };
 
 // A view owns its fetch, image URLs and buttons. A closed or superseded

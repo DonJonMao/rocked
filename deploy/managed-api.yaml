@@ -1,0 +1,6 @@
+# Overlay for an existing inspection stack. Recreates only the API.
+services:
+  api:
+    image: ${INSPECTION_API_IMAGE:?Set a verified inspection API image tag}
+    environment:
+      INSPECTION_MANAGED: "1"
