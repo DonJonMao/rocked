@@ -54,19 +54,20 @@ internal data class Job(
     val recheckOf: String? = task.recheckOf,
     // Immutable observation at phone confirmation. Export always checks the current files.
     val missingOnReceipt: Set<String>? = null,
+    val employeeScope: String? = null,
 ) {
     val current get() = task.steps.getOrNull(index)
     val active get() = finished == null && stopped == null
     val legacyRecheck get() = local && recheckOf != null && task.recheckOf == null
     val editable get() = active && !legacyRecheck && started && !paused && pending == null && current != null
-    val canStop get() = local && active && pending == null && !terminal && current != null
+    val canStop get() = local && employeeScope == null && active && pending == null && !terminal && current != null
     val untouched get() = index == 0 && draft == Draft() && photos.isEmpty() && capture == null
     val archivedAt get() = finished ?: stopped?.at
     val previousIds get() = task.steps.take(index).map { it.id }.toSet()
     val currentPhotos get() = photos.values.filter { it.stepId == current?.id }
     val waitingTerminal get() = active && !local && current == null
     val recovery get() = if (!active) null else pending ?: if (waitingTerminal) records[task.steps.last().id] else null
-    val mode get() = if (local) "本机" else "手机"
+    val mode get() = if (!local) "手机" else if (employeeScope != null) "直连" else "本机"
     val demo get() = if (task.demo == false) "现场" else "演示"
 
     fun stop(reason: String, damaged: Set<String> = emptySet()): Job {
@@ -79,7 +80,7 @@ internal data class Job(
         return copy(paused = false, capture = null, stopped = StopRecord(status, reason, now(), damaged))
     }
 
-    val canInspectEvidence get() = local && (stopped?.status == "review" || (finished != null && photos.isNotEmpty()))
+    val canInspectEvidence get() = employeeScope == null && local && (stopped?.status == "review" || (finished != null && photos.isNotEmpty()))
 
     /** A stopped inspection owes its inherited targets too. A finished inspection already met them. */
     fun missingSteps(missing: Set<String> = emptySet()): Set<String> {
@@ -133,6 +134,7 @@ internal data class Job(
 
     fun errors(payload: StepCompletePayload): List<String> = when {
         capture != null -> listOf("拍摄未完成，请重拍或明确放弃")
+        employeeScope != null && payload.photoIds.size > 30 -> listOf("服务器每步最多归档 30 张照片")
         rejected.isNotEmpty() -> listOf("照片被拒，请重拍或放弃")
         sending.isNotEmpty() -> listOf("照片待手机确认，可重发或放弃")
         else -> TaskGuard.validateStepCompletion(task, payload, previousIds, photos)
@@ -182,6 +184,7 @@ internal data class Job(
     }
 
     fun checkShape() {
+        require(employeeScope == null || employeeScope.matches(Regex("[a-f0-9]{64}")))
         require(id.isNotBlank() && task.steps.size >= 3 && index in 0..task.steps.size && legacyCount in 0..index)
         require(serial >= 0 && (recheckOf == null || (recheckOf.isNotBlank() && recheckOf != id)))
         require(legacyRecheck || task.recheckOf == recheckOf)
@@ -191,7 +194,7 @@ internal data class Job(
         stopped?.let { stop ->
             require(finished == null && report == null && capture == null && !paused)
             require(stop.reason.isNotBlank() && stop.reason.length <= 256 && OffsetDateTime.parse(stop.at).year > 0)
-            if (local) require(current != null && stop.status in setOf("cancelled", "aborted", "review"))
+            if (local && employeeScope == null) require(current != null && stop.status in setOf("cancelled", "aborted", "review"))
             else require(stop.status == "returned")
             require(stop.status != "cancelled" || untouched)
             require((stop.status == "review") == stop.damaged.isNotEmpty())
@@ -231,9 +234,13 @@ internal data class Job(
 private val token = Regex("[a-f0-9-]{36}")
 private val safeName = Regex("photo-[a-f0-9-]{36}\\.jpg")
 
-internal class GlassTaskStore(context: Context) {
+internal class GlassTaskStore(context: Context, private val scope: String? = null) {
     private val app = context.applicationContext
-    private val root = File(app.filesDir, "inspections")
+    val files = if (scope == null) app.filesDir else {
+        require(scope.matches(Regex("[a-f0-9]{64}")))
+        File(app.filesDir, "employee/$scope")
+    }
+    private val root = File(files, "inspections")
     private val gson = Gson()
     private val old = app.getSharedPreferences("inspection_task", Context.MODE_PRIVATE)
     private val outbox = app.getSharedPreferences("glass_photo_outbox", Context.MODE_PRIVATE)
@@ -246,14 +253,14 @@ internal class GlassTaskStore(context: Context) {
     private fun returnMarker(id: String) = File(root, PhotoIntegrity.sha256(id.toByteArray()) + ".returned")
     fun photo(meta: PhotoUploadPayload): File {
         require(safeName.matches(meta.fileName))
-        return File(app.filesDir, "photos/${meta.fileName}")
+        return File(files, "photos/${meta.fileName}")
     }
 
     private fun read(file: File): Job {
         val data = file.readText()
         require(data.length > 65 && PhotoIntegrity.sha256(data.substring(65).toByteArray()) == data.take(64))
         return gson.fromJson(data.substring(65), Job::class.java).also {
-            require(path(it.id) == file)
+            require(path(it.id) == file && it.employeeScope == scope)
             it.checkShape()
         }
     }
@@ -273,7 +280,7 @@ internal class GlassTaskStore(context: Context) {
                 null
             }
         }.toMutableList()
-        if (old.contains("envelope")) {
+        if (scope == null && old.contains("envelope")) {
             require(!partial) // Never migrate or clear legacy data over an unreadable record.
             val migrated = legacy()
             val saved = all.find { it.id == migrated.id }
@@ -286,7 +293,7 @@ internal class GlassTaskStore(context: Context) {
             if (old.edit().clear().commit()) {
                 outbox.edit().also { edit -> migrated.photos.keys.forEach { edit.remove("photo:$it") } }.commit()
             }
-        } else require(old.all.isEmpty())
+        } else if (scope == null) require(old.all.isEmpty())
         require(all.count { it.active } <= 1)
         val keys = all.flatMap { it.photos.keys }
         require(keys.size == keys.distinct().size)
@@ -335,7 +342,7 @@ internal class GlassTaskStore(context: Context) {
             return@synchronized null
         }
         val original = read(file)
-        if (original.local || original.finished != null) return@synchronized null
+        if ((original.local && scope == null) || original.finished != null) return@synchronized null
         if (original.stopped != null) return@synchronized original
         // Keep the last submitted-but-unacknowledged payload for audit only.
         original.copy(capture = null, paused = false, serial = original.serial + 1,
@@ -343,6 +350,7 @@ internal class GlassTaskStore(context: Context) {
     }
 
     fun save(before: Job?, proposed: Job): Job = synchronized(lock) {
+        require(proposed.employeeScope == scope && (before == null || before.employeeScope == scope))
         val file = path(proposed.id)
         if (before == null) {
             val jobs = load()
@@ -416,8 +424,8 @@ internal class GlassTaskStore(context: Context) {
         if (prior != null && prior != next.capture && "photo-$prior" !in next.photos) {
             // Cleanup failure cannot turn an already committed transition into an apparent failure.
             runCatching {
-                File(app.filesDir, "staging/photo-$prior.jpg").delete()
-                if (loadUnreferenced("photo-$prior")) File(app.filesDir, "photos/photo-$prior.jpg").delete()
+                File(files, "staging/photo-$prior.jpg").delete()
+                if (loadUnreferenced("photo-$prior")) File(files, "photos/photo-$prior.jpg").delete()
             }
         }
         next
@@ -474,7 +482,7 @@ internal class GlassTaskStore(context: Context) {
             list.forEach { pid ->
                 val name = "$pid.jpg"
                 require(safeName.matches(name) && pid !in photos)
-                photos[pid] = EvidenceArchive.describe(File(app.filesDir, "photos/$name"), pid, key)
+                photos[pid] = EvidenceArchive.describe(File(files, "photos/$name"), pid, key)
             }
         }
         outbox.all.filterKeys { it.startsWith("photo:") }.forEach { (_, raw) ->

@@ -12,6 +12,7 @@ deploy/runtime/
 deploy/backups/
 server/.env
 android/phone-app/src/commissioning/res/raw/inspection_ca.crt
+android/glass-app/src/commissioning/res/raw/inspection_ca.crt
 android/.client-test-cache/
 artifacts/server-field/
 android/.private/

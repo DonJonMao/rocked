@@ -5,6 +5,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import androidx.work.Worker
 import com.inspection.demo.protocol.ReportSyncPolicy
+import com.inspection.demo.protocol.EmployeeSession
 
 /** Recovery schedules the same unique uploader; it never uploads concurrently. */
 class InspectionSyncRecoveryWorker(appContext: Context, workerParams: WorkerParameters) : Worker(appContext, workerParams) {
@@ -30,7 +31,9 @@ class InspectionSyncWorker(
         if (endpoint.isBlank()) return Result.success()
         val token = SyncSession.token() ?: return Result.success()
         return try {
-            upload(endpoint, token)
+            val employee = SyncSession.worker()
+            if (BuildConfig.EMPLOYEE_RELAY && employee?.tokenForReports(endpoint) != token) return Result.success()
+            upload(endpoint, token, InspectionDatabase.scoped(applicationContext, employee?.scope), employee)
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (_: Exception) {
@@ -42,12 +45,15 @@ class InspectionSyncWorker(
         endpoint: String,
         token: String,
         db: InspectionDatabase = InspectionDatabase.get(applicationContext),
+        employee: EmployeeSession? = null,
     ): Result {
         // Scope recovery, selection, leases AND retry decisions. An old local-only
         // backlog must never enter a network batch, even when it fills the first page.
         val session = SyncSession.currentGeneration()
         val sessionActive = { SyncSession.isCurrent(session, token) }
-        val store = PhoneSyncStore(applicationContext, db, endpoint)
+        if (employee != null && employee.tokenForReports(endpoint) != token) return Result.success()
+        val store = PhoneSyncStore(applicationContext, db, endpoint, employee?.scope)
+        val tasks = PhoneTaskStore(applicationContext, db, employee)
         if (!store.recoverStaleSending()) return Result.retry()
         val dueEntries = store.due().take(MAX_BATCH_SIZE)
 
@@ -57,7 +63,7 @@ class InspectionSyncWorker(
             if (!store.markSending(entry.reportId, started)) return Result.retry()
             when (val result = InspectionServerClient.uploadBundle(
                 endpoint, token, entry,
-                java.io.File(applicationContext.filesDir, "photos"),
+                java.io.File(tasks.files, "photos"),
                 sessionActive = sessionActive,
             )) {
                 ReportUploadResult.Success -> {
@@ -84,8 +90,7 @@ class InspectionSyncWorker(
                         }
                         val returned = status.getOrNull()?.returned
                         if (returned != null) {
-                            val confirmed = PhoneTaskStore(applicationContext, db)
-                                .confirmServerReturn(returned, endpoint, started)
+                            val confirmed = tasks.confirmServerReturn(returned, endpoint, started)
                             if (!confirmed.accepted) return Result.retry()
                             continue
                         }
@@ -106,6 +111,7 @@ class InspectionSyncWorker(
 /** Enter a short-lived device token on the phone. Never include it in the APK, prefs or work data. */
 internal object SyncSession {
     private var value: String? = null
+    private var employee: EmployeeSession? = null
     private var expires = 0L
     private var generation = 0L
 
@@ -116,12 +122,28 @@ internal object SyncSession {
 
     @Synchronized fun update(input: String) {
         generation++
+        employee = null
         value = input.trim().takeIf { it.isNotEmpty() }
         expires = android.os.SystemClock.elapsedRealtime() + 8L * 60 * 60 * 1000
     }
 
+    @Synchronized fun begin(worker: EmployeeSession, endpoint: String) {
+        val remaining = worker.remainingMillis()
+        require(remaining > 0)
+        val bearer = worker.tokenForReports(endpoint)
+        generation++
+        employee = worker
+        value = bearer
+        expires = android.os.SystemClock.elapsedRealtime() + remaining
+    }
+
+    @Synchronized fun worker(): EmployeeSession? = token()?.let { employee }
+
     @Synchronized fun token(): String? {
-        if (android.os.SystemClock.elapsedRealtime() >= expires) value = null
+        if (android.os.SystemClock.elapsedRealtime() >= expires) {
+            value = null
+            employee = null
+        }
         return value
     }
 }

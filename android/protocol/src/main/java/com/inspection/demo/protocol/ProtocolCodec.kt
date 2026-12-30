@@ -83,11 +83,15 @@ object ProtocolCodec {
         }
     }
 
-    fun checkInstant(value: String) {
+    fun checkInstant(value: String) { instantMillis(value) }
+
+    internal fun instantMillis(value: String): Long {
         require(instant.matches(value)) { "时间须使用带时区的 ISO 日期时间" }
         // API 24 lacks java.time. Strip fractional seconds only for the calendar validity check.
         val basic = value.replace(Regex("""\.\d+"""), "")
-        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).apply { isLenient = false }.parse(basic)
+        val seconds = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US).apply { isLenient = false }.parse(basic)
+        val fraction = value.substringAfter('.', "").takeWhile { it.isDigit() }.take(3).padEnd(3, '0')
+        return requireNotNull(seconds).time + fraction.toLong()
     }
 
     /** Bound nesting before building the tree. Reject duplicate keys, including escaped spellings. */

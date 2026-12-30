@@ -30,7 +30,7 @@ import android.os.Looper
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 
-class RokidPhoneTransport(context: Context, store: PhoneTaskStore) {
+class RokidPhoneTransport(context: Context, private val store: PhoneTaskStore) {
     var onStatus: (String) -> Unit = {}
     var onMessage: suspend (ProtocolEnvelope) -> Unit = {}
     var onHeartbeat: (String, DeviceHeartbeatPayload) -> Unit = { _, _ -> }
@@ -233,7 +233,12 @@ class RokidPhoneTransport(context: Context, store: PhoneTaskStore) {
     private fun sentAt() = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date())
 
     fun sendDispatch(payload: TaskDispatchPayload, taskId: String) {
-        sendControl(ProtocolCodec.dispatch(taskId, payload, sentAt())) {
+        val dispatch = ProtocolCodec.dispatch(taskId, payload, sentAt())
+        if (BuildConfig.EMPLOYEE_RELAY) {
+            val employee = SyncSession.worker() ?: return
+            if (employee.scope != store.scope || employee.employeeId != payload.assignee.id) return
+        }
+        sendControl(dispatch.copy(deviceId = store.companionId ?: dispatch.deviceId)) {
             onStatus("任务待眼镜确认")
         }
     }

@@ -12,7 +12,11 @@ import java.io.File
 class InspectionServerLiveTest {
     @Test fun actualKotlinCodecAndUploaderArchiveServerIssuedTask() = runBlocking {
         assumeTrue(System.getenv("ROCKED_LIVE_TEST") == "true")
-        val endpoint = "https://127.0.0.1:8443/api/inspection/reports"
+        val origin = if (System.getenv("GLASS_TEST_DISPOSABLE") == "yes")
+            checkNotNull(System.getenv("GLASS_TEST_ORIGIN")).also {
+                require(it.matches(Regex("https://127[.]0[.]0[.]1:[0-9]{4,5}")) && !it.endsWith(":8443"))
+            } else "https://127.0.0.1:8443"
+        val endpoint = "$origin/api/inspection/reports"
         val token = checkNotNull(System.getenv("DEVICE_TOKEN"))
         val directory = File(".client-test-cache/live")
         val reference = JsonParser.parseString(File(directory, "reference-report.json").readText()).asJsonObject

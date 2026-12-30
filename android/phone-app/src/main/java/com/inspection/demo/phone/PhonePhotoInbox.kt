@@ -33,8 +33,8 @@ internal class PhonePhotoInbox(
             (id == null || id == meta.photo.photoId) && size == meta.photo.sizeBytes && sha.equals(meta.photo.sha256, true)
     }
 
-    private val prefs = context.getSharedPreferences("inspection-photo-inbox", Context.MODE_PRIVATE)
-    private val directory = File(context.filesDir, "incoming-evidence")
+    private val prefs = context.getSharedPreferences(store.namespace("inspection-photo-inbox"), Context.MODE_PRIVATE)
+    private val directory = File(store.files, "incoming-evidence")
     private val gson = Gson()
     private fun key(pending: Pending) =
         "meta-" + PhotoIntegrity.sha256(gson.toJson(listOf(pending.task, pending.photo.photoId)).toByteArray())

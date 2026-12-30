@@ -15,7 +15,24 @@ import java.util.Date
 import java.util.Locale
 
 /** The SDK and Activity can own different instances. All read/decide/write sequences use Room transactions. */
-class PhoneTaskStore(context: Context, private val db: InspectionDatabase = InspectionDatabase.get(context)) {
+class PhoneTaskStore(
+    context: Context,
+    private val db: InspectionDatabase = InspectionDatabase.get(context),
+    private val employee: EmployeeSession? = null,
+) {
+    internal val scope = employee?.scope
+    // Opaque per-installation partition for the paired SDK. Never put a bearer
+    // credential or a login code in a task envelope. Server auth stays on the phone.
+    internal val companionId: String? by lazy {
+        if (scope == null) null else {
+            val prefs = app.getSharedPreferences("employee-companions", Context.MODE_PRIVATE)
+            prefs.getString(scope, null) ?: ("relay-" + java.util.UUID.randomUUID().toString().replace("-", "")).also {
+                check(prefs.edit().putString(scope, it).commit())
+            }
+        }
+    }
+    internal val files = if (scope == null) context.filesDir else File(context.filesDir, "relay/$scope")
+    internal fun namespace(name: String) = if (scope == null) name else "$name-$scope"
     data class CompletionResult(
         val accepted: Boolean,
         val reason: String? = null,
@@ -76,12 +93,12 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
 
     private val app = context.applicationContext
     private val catalog by lazy { Building4Catalog(app) }
-    private val prefs = app.getSharedPreferences("phone_inspection_task", Context.MODE_PRIVATE)
+    private val prefs = app.getSharedPreferences(namespace("phone_inspection_task"), Context.MODE_PRIVATE)
     private val active = db.taskSnapshotDao()
     private val history = db.taskHistoryDao()
     private val queue = db.syncQueueDao()
     private val gson = Gson()
-    private val photos = File(context.filesDir, "photos")
+    private val photos = File(files, "photos")
 
     fun evidence(taskId: String, metadata: PhotoUploadPayload): File =
         localPhoto(photos, taskId, metadata.photoId, metadata.sha256.orEmpty(), metadata.mimeType)
@@ -107,6 +124,8 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
     private fun Snapshot.checked(expectedId: String): Snapshot {
         check(expectedId == id && TaskGuard.validateDispatchEnvelope(envelope).isEmpty())
         val task = task
+        if (employee != null) check(!localRecheck && task.assignee.id == employee.employeeId &&
+            issuer != null && issuer == ReportOrigin.issuer(employee.service + "/reports"))
         if (localRecheck) check(issuer == null && task.recheckOf != null)
         if (issuer != null) check(task.demo != true && issuer.matches(Regex("[a-f0-9]{64}")))
         val ids = task.steps.map { it.id }
@@ -283,6 +302,17 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
         CompletionResult(true)
     }
 
+    /** Only a rejection returned by the original server can reopen this worker's pending job. */
+    internal suspend fun resumeRejected(taskId: String, endpoint: String, receipt: EmployeeReceipt) = mutate { row ->
+        if (employee == null || row?.id != taskId || row.returnReason == null ||
+            row.issuer == null || row.issuer != ReportOrigin.issuer(endpoint) || receipt.returnPending ||
+            receipt.reason.isNullOrBlank() || receipt.status !in setOf("queued", "received")) {
+            return@mutate CompletionResult(false, "审批记录与任务不匹配")
+        }
+        persist(row.copy(returnReason = null))
+        CompletionResult(true)
+    }
+
     /** Complete both sides of a return in one transaction, even if a new task is now active. */
     internal suspend fun confirmServerReturn(receipt: ServerReturn, endpoint: String, started: Long? = null) = mutate { row ->
         val id = receipt.taskId
@@ -347,6 +377,10 @@ class PhoneTaskStore(context: Context, private val db: InspectionDatabase = Insp
     private suspend fun save(
         taskId: String, payload: TaskDispatchPayload, issuer: String?, localRecheck: Boolean = false,
     ) = mutate { current ->
+        if (employee != null && (employee.employeeId != payload.assignee.id || localRecheck ||
+                issuer == null || issuer != ReportOrigin.issuer(employee.service + "/reports"))) {
+            return@mutate CompletionResult(false, "仅允许转发本人的服务器任务")
+        }
         val envelope = ProtocolCodec.dispatch(taskId, payload, iso(System.currentTimeMillis()))
         val errors = TaskGuard.validateDispatchEnvelope(envelope) + TaskGuard.validateDispatch(payload)
         if (errors.isNotEmpty()) return@mutate CompletionResult(false, errors.joinToString("；"))

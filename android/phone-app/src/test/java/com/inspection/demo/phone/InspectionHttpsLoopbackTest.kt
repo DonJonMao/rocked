@@ -27,6 +27,37 @@ class InspectionHttpsLoopbackTest {
     private fun completion(name: String) =
         ProtocolCodec.payload(ProtocolCodec.decode(raw(name)), StepCompletePayload::class.java) as StepCompletePayload
 
+    @Test fun untrustedCertificateStopsBothClientsBeforeAnyHttpRequest() = runBlocking {
+        val directory = Files.createTempDirectory("inspection-untrusted-").toFile()
+        val ssl = context(directory)
+        val server = ssl.serverSocketFactory.createServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val requests = AtomicInteger()
+        val connections = AtomicInteger()
+        val listener = thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val peer = runCatching { server.accept() }.getOrNull() ?: break
+                peer.use {
+                    connections.incrementAndGet()
+                    it.soTimeout = 4000
+                    if (runCatching { it.getInputStream().read() }.getOrDefault(-1) >= 0) requests.incrementAndGet()
+                }
+            }
+        }
+        try {
+            val root = "https://127.0.0.1:${server.localPort}/api/inspection"
+            val api = EmployeeApi(root)
+            val response = runCatching { api.signIn("local-test", "00000000") }.exceptionOrNull()
+            assertTrue(response is javax.net.ssl.SSLException)
+            assertTrue(InspectionServerClient.nextTask("$root/reports", UUID.randomUUID().toString()).isFailure)
+        } finally {
+            server.close()
+            listener.join(5000)
+            directory.deleteRecursively()
+        }
+        assertTrue(connections.get() >= 2)
+        assertEquals(0, requests.get())
+    }
+
     @Test fun verifiedHttpsArchivesRealFixtureExactlyOnceAcrossRetries() = runBlocking {
         val directory = Files.createTempDirectory("inspection-https-").toFile()
         val previous = HttpsURLConnection.getDefaultSSLSocketFactory()

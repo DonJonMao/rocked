@@ -1,0 +1,15 @@
+<resources>
+    <string name="inspection_heartbeat_timeout">眼镜心跳超时，90 秒未收到</string>
+    <string name="inspection_heartbeat">心跳 %1$s · 电量 %2$d%% · 版本 %3$s</string>
+    <string name="inspection_sdk_waiting">SDK 未初始化</string>
+    <string name="inspection_sdk_unconfigured">尚未配置企业 AK/SK，可核对服务器任务，无法连接眼镜</string>
+    <string name="inspection_worker_terminal">员工中转 · %1$s（%2$s）\n终端 %3$s</string>
+    <string name="inspection_login_help">终端编号  %1$s\n请管理员为本人和这台手机签发登录码。</string>
+    <string name="inspection_import_help">请分享单份 JSON 并授予读取权限，或使用应用内选择器</string>
+    <string name="inspection_import_error">无法导入，%1$s</string>
+    <string name="inspection_dispatch_error">未派单，%1$s</string>
+    <string name="inspection_return_ack">任务 %1$s 已退回，原记录和照片保留。请核对眼镜状态，未收到时从历史重发退单通知</string>
+    <string name="inspection_return_rejected">退单未获批准，可继续巡检。\n%1$s</string>
+    <string name="inspection_draft_failure">草稿未保存，%1$s</string>
+    <string name="inspection_local_archive">手机本地归档 %1$d 份，未配置服务器，仅本地保存</string>
+</resources>

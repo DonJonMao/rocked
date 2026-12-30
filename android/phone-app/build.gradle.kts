@@ -21,6 +21,18 @@ localSecrets.getProperty("inspection.syncUrl")?.takeIf(String::isNotBlank)?.let 
     }
 }
 
+val employeeRelay = when (localSecrets.getProperty("inspection.employeeRelay", "false").trim()) {
+    "true" -> true
+    "false" -> false
+    else -> error("inspection.employeeRelay must be true or false")
+}
+if (employeeRelay) {
+    val uri = URI(localSecrets.getProperty("inspection.syncUrl", ""))
+    require(uri.rawPath == "/api/inspection/reports" && uri.port in -1..65535 && uri.port != 0) {
+        "The employee relay requires an HTTPS inspection.syncUrl ending in /api/inspection/reports"
+    }
+}
+
 fun buildConfigString(key: String): String {
     val value = localSecrets.getProperty(key, "")
         .replace("\\", "\\\\")
@@ -62,12 +74,13 @@ android {
         applicationId = phoneApplicationId
         minSdk = 24
         targetSdk = 34
-        versionCode = 6
+        versionCode = 7
         versionName = "0.2.1"
         buildConfigField("String", "ROKID_APP_ID", buildConfigString("rokid.appId"))
         buildConfigField("String", "ROKID_APP_SECRET", buildConfigString("rokid.appSecret"))
         buildConfigField("String", "ROKID_CLIENT_ID", buildConfigString("rokid.clientId"))
         buildConfigField("String", "REPORT_SYNC_URL", buildConfigString("inspection.syncUrl"))
+        buildConfigField("boolean", "EMPLOYEE_RELAY", employeeRelay.toString())
         // Server bearer credentials do not belong in an APK, including Debug.
         val paired = listOf("rokid.appId", "rokid.appSecret").all { key ->
             val value = localSecrets.getProperty(key, "").trim()
@@ -89,6 +102,10 @@ android {
         jvmTarget = "1.8"
     }
     buildFeatures { buildConfig = true }
+    if (gradle.startParameter.projectProperties["managedUiTests"] == "true") {
+        sourceSets.getByName("test") { java.srcDirs("../managed-test", "src/managedTest/java") }
+        testOptions.unitTests.all { it.outputs.upToDateWhen { false } }
+    }
     // Opt into the locally generated CA only for a commissioning Debug APK.
     // A clean checkout without bootstrap.py still builds against system CAs.
     if (fieldConfig != null && gradle.startParameter.projectProperties["commissioningCa"] == "true") {

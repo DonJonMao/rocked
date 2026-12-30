@@ -7,7 +7,15 @@ sdk.dir=/absolute/path/to/Android/sdk
 rokid.appId=
 rokid.appSecret=
 rokid.clientId=InspectionGlass
-# Optional HTTPS URL. Supply a short-lived access token in the app itself.
+# Direct staff APK. The glasses authenticate with a one-time code.
+# inspection.directUrl=https://inspection.example/api/inspection
+#
+# Optional managed phone + receive-only glasses. Leave directUrl blank
+# when building these two APKs. SDK pairing still requires the vendor keys.
+# inspection.employeeRelay=true
+# inspection.syncUrl=https://inspection.example/api/inspection/reports
+#
+# Legacy phone only. Never put an administrative or device bearer in an APK.
 inspection.syncUrl=
 
 # Optional enterprise application IDs.

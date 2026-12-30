@@ -16,8 +16,10 @@ class PhoneSyncStore(
     private val db: InspectionDatabase = InspectionDatabase.get(context),
     // Without a destination this is the complete local archive, including unreleasable and old rows.
     private val endpoint: String? = null,
+    scope: String? = null,
 ) {
-    private val preferences = context.applicationContext.getSharedPreferences("phone_inspection_sync", Context.MODE_PRIVATE)
+    private val preferences = context.applicationContext.getSharedPreferences(
+        if (scope == null) "phone_inspection_sync" else "phone_inspection_sync-$scope", Context.MODE_PRIVATE)
     private val dao = db.syncQueueDao()
 
     private suspend fun <T> transaction(action: suspend (List<InspectionSyncEntry>) -> T): T = withContext(Dispatchers.IO) {

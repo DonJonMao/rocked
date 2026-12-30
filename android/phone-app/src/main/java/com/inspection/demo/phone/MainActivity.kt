@@ -32,7 +32,9 @@ class MainActivity : AppCompatActivity() {
     private var previewEpoch = 0
     private var exporting: String? = null
     private val main = Handler(Looper.getMainLooper())
-    private val stale = Runnable { heartbeat.text = "眼镜心跳超时，90 秒未收到" }
+    private val stale = Runnable { heartbeat.setText(R.string.inspection_heartbeat_timeout) }
+    private var relay: EmployeeRelay? = null
+    private var refreshShift: Job? = null
     private val serverMode get() = BuildConfig.REPORT_SYNC_URL.isNotBlank()
     private var dispatchTimer: Runnable? = null
     private var selectedTask: DispatchRetryController.Task? = null
@@ -64,9 +66,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun action(block: suspend () -> Unit) = lifecycleScope.launch {
         try {
+            if (relay?.current == false) { relay?.resume(); return@launch }
             block()
         } catch (cancel: CancellationException) {
             throw cancel
+        } catch (error: ServiceProblem) {
+            status.text = relay?.problem(error) ?: "服务器请求未完成"
+        } catch (_: java.io.IOException) {
+            status.text = "暂未同步，请核对网络、存储和服务器证书"
         } catch (_: Exception) {
             status.text = "操作未完成，请检查存储空间、任务记录与证据完整性。已保留原数据"
         }
@@ -79,17 +86,34 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        exporting = savedInstanceState?.getString("exporting")
-        taskStore = PhoneTaskStore(this)
-        syncStore = PhoneSyncStore(this)
+        if (BuildConfig.EMPLOYEE_RELAY) {
+            val shift = EmployeeRelay(this, BuildConfig.REPORT_SYNC_URL)
+            relay = shift
+            if (!shift.open()) return
+        }
+        val worker = relay?.employee
+        val db = InspectionDatabase.scoped(this, worker?.scope)
+        if (worker == null) exporting = savedInstanceState?.getString("exporting")
+        taskStore = PhoneTaskStore(this, db, worker)
+        syncStore = PhoneSyncStore(this, db, scope = worker?.scope)
         status = TextView(this).apply { textSize = 17f; text = "正在检查手机记录…" }
         heartbeat = TextView(this).apply { text = "尚未收到眼镜心跳" }
-        link = TextView(this).apply { text = "SDK 未初始化" }
+        link = TextView(this).apply {
+            setText(if (getString(R.string.inspection_pairing) == "PAIRING_CONFIGURED") R.string.inspection_sdk_waiting
+                    else R.string.inspection_sdk_unconfigured)
+        }
         scan = button("扫描并选择眼镜") { transport.scan() }.apply { isEnabled = false }
         p2p = button("建立或重试 P2P") { transport.connectP2p() }.apply { isEnabled = false }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(28, 28, 28, 36)
+            if (worker != null) {
+                addView(TextView(this@MainActivity).apply {
+                    text = getString(R.string.inspection_worker_terminal, worker.name, worker.employeeId, worker.deviceId)
+                    textSize = 18f
+                })
+                addView(button("退出当班登录") { relay?.leave() })
+            }
             addView(link)
             addView(heartbeat)
             addView(button("授权并初始化 SDK") { requestPermissionsThenInitialize() })
@@ -97,11 +121,11 @@ class MainActivity : AppCompatActivity() {
             addView(p2p)
             addView(status)
             addView(button("查看或重发当前任务") { resumeDispatch() })
-            addView(button("退回未完成任务 / 重试退单") { returnPreview() })
-            addView(button("历史记录与导出") { history() })
+            addView(button(if (worker != null) "申请退单 / 核对审批" else "退回未完成任务 / 重试退单") { returnPreview() })
+            addView(button(if (worker != null) "本人历史记录" else "历史记录与导出") { history() })
             addView(button("报告同步状态") { syncStatus() })
             if (serverMode) {
-                addView(button("输入或清除本次会话凭证") { credentials() })
+                if (worker == null) addView(button("输入或清除本次会话凭证") { credentials() })
                 addView(button("领取服务器任务") { fetch() })
                 addView(button("重试临时失败的同步") { retryUpload(false) })
                 addView(button("修正配置后重新发送被拒报告") {
@@ -122,7 +146,7 @@ class MainActivity : AppCompatActivity() {
                     .setNegativeButton("取消", null).show()
             }
             sdk.onHeartbeat = { _, value ->
-                heartbeat.text = "心跳 ${value.connection} · 电量 ${value.batteryPercent}% · 版本 ${value.appVersion}"
+                heartbeat.text = getString(R.string.inspection_heartbeat, value.connection, value.batteryPercent, value.appVersion)
                 main.removeCallbacks(stale)
                 main.postDelayed(stale, HeartbeatPolicy.TIMEOUT_MS)
             }
@@ -193,6 +217,7 @@ class MainActivity : AppCompatActivity() {
 
     @Suppress("DEPRECATION")
     private fun incoming(value: Intent) {
+        if (relay != null) return
         if (value.action !in setOf(Intent.ACTION_VIEW, Intent.ACTION_SEND)) return
         setIntent(Intent(Intent.ACTION_MAIN))
         runCatching {
@@ -210,7 +235,7 @@ class MainActivity : AppCompatActivity() {
                 val raw = checkNotNull(value.getStringExtra(Intent.EXTRA_TEXT))
                 importRaw { raw }
             }
-        }.onFailure { status.text = "请分享单份 JSON 并授予读取权限，或使用应用内选择器" }
+        }.onFailure { status.setText(R.string.inspection_import_help) }
     }
 
     private fun importFile(uri: Uri) = importRaw {
@@ -225,7 +250,7 @@ class MainActivity : AppCompatActivity() {
             val result = withContext(Dispatchers.IO) { TaskDispatchFileParser.parse(read()) }
             if (owner != previewEpoch) return@action
             result.onSuccess { previewTask(it, false) }
-                .onFailure { status.text = "无法导入，${it.message?.take(180)}" }
+                .onFailure { status.text = getString(R.string.inspection_import_error, it.message?.take(180).orEmpty()) }
         }
     }
 
@@ -233,7 +258,11 @@ class MainActivity : AppCompatActivity() {
         item: ImportedTaskDispatch, server: Boolean, resend: Boolean = false,
         serverIssued: Boolean = false, localRecheck: Boolean = false,
     ) {
-        val session = if (server) SyncSession.currentGeneration() else null
+        if (relay != null && (!server && !(resend && serverIssued) || localRecheck)) {
+            status.text = "仅允许转发本人已领取的服务器任务"
+            return
+        }
+        val session = if (server || relay != null) SyncSession.currentGeneration() else null
         val payload = item.payload
         val errors = if (resend || !::catalog.isInitialized) TaskGuard.validateDispatch(payload)
             else catalog.validateImportedTask(payload)
@@ -290,7 +319,7 @@ class MainActivity : AppCompatActivity() {
             taskStore.saveServerDispatch(id, item.payload, BuildConfig.REPORT_SYNC_URL)
         }
         if (!saved.accepted) {
-            status.text = "未派单，${saved.reason}"
+            status.text = getString(R.string.inspection_dispatch_error, saved.reason.orEmpty())
             return@action
         }
         if (saved.readOnly) {
@@ -320,6 +349,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun returnPreview() = action {
+        if (relay != null && taskStore.returnCandidate()?.pendingReason != null) {
+            reconcileReturn()
+            if (taskStore.returnCandidate()?.pendingReason != null) status.text = "申请已提交，等待管理员审批"
+            return@action
+        }
         val row = taskStore.returnCandidate()
         if (row == null) {
             status.text = "没有可退回的未完成任务。已完成但上传被拒时，请在管理台核对并关闭未归档任务。"
@@ -333,9 +367,12 @@ class MainActivity : AppCompatActivity() {
                 isEnabled = false
             }
         }
-        AlertDialog.Builder(this@MainActivity).setTitle("确认退回任务？")
-            .setMessage("${row.asset} · 已完成 ${row.progress} 步\n${row.taskId}\n保留历史和照片，原单将不能继续。请确认现场人员已停止操作。")
-            .setView(input).setPositiveButton(if (row.pendingReason == null) "确认退单" else "重试退单") { _, _ ->
+        val warning = if (relay != null) "提交后暂停执行，由管理员审批。驳回后可继续巡检。"
+            else "保留历史和照片，原单将不能继续。请确认现场人员已停止操作。"
+        val submit = if (relay != null) "提交申请" else if (row.pendingReason == null) "确认退单" else "重试退单"
+        AlertDialog.Builder(this@MainActivity).setTitle(if (relay != null) "申请退单" else "确认退回任务？")
+            .setMessage("${row.asset} · 已完成 ${row.progress} 步\n${row.taskId}\n$warning")
+            .setView(input).setPositiveButton(submit) { _, _ ->
                 action { returnTask(row, input.text.toString().trim()) }
             }.setNegativeButton("取消", null).show()
     }
@@ -346,6 +383,18 @@ class MainActivity : AppCompatActivity() {
         val token = SyncSession.token()
         if (row.issuer != null && (token == null || row.issuer != ReportOrigin.issuer(endpoint))) {
             status.text = "请连接原派单服务并输入本次会话凭证后退单"
+            return
+        }
+        relay?.let { shift ->
+            if (reason.isBlank()) { status.text = "请填写退单原因"; return }
+            val response = withContext(Dispatchers.IO) {
+                shift.api.requestReturn(checkNotNull(shift.employee), row.taskId, reason)
+            }
+            if (shift.current && response.returnPending) {
+                val frozen = taskStore.requestReturn(row.taskId, response.requestedReason ?: reason, endpoint)
+                stopDispatch(row.taskId)
+                status.text = if (frozen.accepted) "已申请退单，等待管理员审批" else "请重新核对服务器审批状态"
+            }
             return
         }
         // Older servers do not implement returns. Do not freeze a usable local task
@@ -393,7 +442,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun notifyReturn(id: String) {
         stopDispatch(id)
-        status.text = "任务 $id 已退回，原记录和照片保留。请核对眼镜状态，未收到时从历史重发退单通知"
+        status.text = getString(R.string.inspection_return_ack, id)
         if (transport.canSend()) transport.sendTaskReturn(id)
     }
 
@@ -405,6 +454,27 @@ class MainActivity : AppCompatActivity() {
         if (row.issuer != ReportOrigin.issuer(endpoint)) return
         val generation = SyncSession.currentGeneration()
         val token = SyncSession.token() ?: return
+        relay?.let { shift ->
+            val who = checkNotNull(shift.employee)
+            val receipt = withContext(Dispatchers.IO) { shift.api.status(who, row.taskId) }
+            if (!shift.current) return
+            if (receipt.returnPending) {
+                stopDispatch(row.taskId)
+                if (row.pendingReason == null) taskStore.requestReturn(row.taskId, checkNotNull(receipt.requestedReason), endpoint)
+                status.text = "已申请退单，等待管理员审批"
+                return
+            }
+            if (receipt.status != "returned") {
+                if (row.pendingReason != null && taskStore.resumeRejected(row.taskId, endpoint, receipt).accepted)
+                    status.text = getString(R.string.inspection_return_rejected, receipt.reason.orEmpty())
+                if (receipt.status == "received" && row.progress > receipt.completed) {
+                    val latest = taskStore.currentSummary()?.takeIf { it.taskId == row.taskId } ?: return
+                    val step = latest.payload.steps[row.progress - 1]
+                    withContext(Dispatchers.IO) { shift.api.progress(who, row.taskId, row.progress, step.id) }
+                }
+                return
+            }
+        }
         val state = InspectionServerClient.taskStatus(endpoint, token, row.taskId).getOrNull()
         if (state?.returned != null && SyncSession.isCurrent(generation, token) &&
             taskStore.confirmServerReturn(state.returned, endpoint).accepted) notifyReturn(row.taskId)
@@ -447,6 +517,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Process sequential SDK messages off-main. Only the durable result authorizes an acknowledgement. */
     private suspend fun handleMessage(envelope: ProtocolEnvelope) {
+        if (relay?.current == false) return
         val id = checkNotNull(envelope.taskId)
         if (envelope.type in setOf("task.ack", "task.start", "task.resume", "task.pause", "step.draft", "step.complete") &&
             taskStore.returnedReason(id) != null) {
@@ -499,7 +570,10 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 withContext(Dispatchers.Main) {
-                    if (result.accepted) retry.confirmedByStep(id)
+                    if (result.accepted) {
+                        retry.confirmedByStep(id)
+                        if (relay != null && !result.terminal) action { reconcileReturn(id) }
+                    }
                     transport.sendStepAck(id, payload, result.accepted, result.reason)
                     if (result.terminal) {
                         // Exact last-step replay recovers A even while B occupies the active slot.
@@ -517,7 +591,7 @@ class MainActivity : AppCompatActivity() {
                 val draft = ProtocolCodec.payload(envelope, StepDraftPayload::class.java) as StepDraftPayload
                 val issuedAt = envelope.commandId?.substringAfterLast('-')?.toLongOrNull() ?: 0L
                 val result = taskStore.markStepDraft(id, draft, issuedAt)
-                if (!result.accepted) withContext(Dispatchers.Main) { status.text = "草稿未保存，${result.reason}" }
+                if (!result.accepted) withContext(Dispatchers.Main) { status.text = getString(R.string.inspection_draft_failure, result.reason.orEmpty()) }
             }
         }
     }
@@ -596,9 +670,9 @@ class MainActivity : AppCompatActivity() {
             dialog.setNeutralButton("重发退单通知") { _, _ -> transport.sendTaskReturn(id) }
         } else if (record.missing != null) {
             dialog.setPositiveButton("请求原图") { _, _ -> requestOriginal(id) }
-            if (record.canRecheck && ::authoring.isInitialized)
+            if (relay == null && record.canRecheck && ::authoring.isInitialized)
                 dialog.setNeutralButton("新建复检") { _, _ -> authoring.recheck(record) }
-        } else if (record.canExport) {
+        } else if (record.canExport && relay == null) {
             dialog.setPositiveButton("另存 JSON") { _, _ -> exporting = id; saveJson.launch("inspection.json") }
                 .setNeutralButton("证据包") { _, _ -> exporting = id; saveZip.launch("inspection.zip") }
         }
@@ -678,7 +752,17 @@ class MainActivity : AppCompatActivity() {
         reconcileReturn()
         if (session != SyncSession.currentGeneration() || SyncSession.token() != token) return@action
         if (taskStore.returnCandidate()?.pendingReason != null) {
-            status.text = "原任务仍待退单确认，请点击重试退单"
+            status.text = if (relay != null) "等待管理员审批" else "原任务仍待退单确认，请点击重试退单"
+            return@action
+        }
+        relay?.let { shift ->
+            val next = withContext(Dispatchers.IO) { shift.api.next(checkNotNull(shift.employee)) }
+            if (!shift.current) return@action
+            if (next == null) { status.text = "暂无本人任务"; return@action }
+            if (!::catalog.isInitialized) { status.text = "请在台账加载后重新领取"; return@action }
+            val field = next.payload.copy(demo = false)
+            val payload = if (next.payload.demo == null && catalog.matchesSiteTask(field)) field else next.payload
+            previewTask(ImportedTaskDispatch(next.taskId, payload), true)
             return@action
         }
         val result = InspectionServerClient.nextTask(BuildConfig.REPORT_SYNC_URL, token)
@@ -710,7 +794,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun retryUpload(rejected: Boolean) = action {
         if (SyncSession.token() == null) status.text = "请先输入本次会话凭证"
-        else if (PhoneSyncStore(this@MainActivity, endpoint = BuildConfig.REPORT_SYNC_URL).retryUnfinished(rejected)) {
+        else if (PhoneSyncStore(this@MainActivity, InspectionDatabase.scoped(this@MainActivity, taskStore.scope),
+                BuildConfig.REPORT_SYNC_URL, taskStore.scope).retryUnfinished(rejected)) {
             InspectionSyncScheduler.enqueue(this@MainActivity)
             status.text = "已请求后台重试，请查看报告同步状态"
         } else status.text = "队列变更未保存，请重试"
@@ -719,7 +804,7 @@ class MainActivity : AppCompatActivity() {
     private fun syncStatus() = action {
         val rows = syncStore.load()
         if (!serverMode) {
-            status.text = "手机本地归档 ${rows.size} 份，未配置服务器，仅本地保存"
+            status.text = getString(R.string.inspection_local_archive, rows.size)
             return@action
         }
         val labels = mapOf("pending" to "待发送", "sending" to "发送中", "failed" to "可重试",
@@ -741,7 +826,32 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("关闭", null).show()
     }
 
+    override fun onResume() {
+        super.onResume()
+        val active = relay ?: return
+        active.resume()
+        if (!active.current || !::taskStore.isInitialized) return
+        refreshShift?.cancel()
+        refreshShift = lifecycleScope.launch {
+            while (isActive && active.current) {
+                action {
+                    if (taskStore.returnCandidate() == null) {
+                        // The inbox might be empty. Still verify the shift on a shared phone.
+                        withContext(Dispatchers.IO) { active.api.checkSession(checkNotNull(active.employee)) }
+                    } else reconcileReturn()
+                }.join()
+                delay(30_000)
+            }
+        }
+    }
+
+    override fun onPause() {
+        refreshShift?.cancel()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        relay?.close()
         retry.close()
         main.removeCallbacksAndMessages(null)
         if (::preview.isInitialized) preview.dismiss()
