@@ -24,17 +24,26 @@ echo '模拟 adb，未接触真机'
 ./field-install.sh "${g[@]}" >"$work/check"
 if grep -q ' install ' "$work/invocations"; then echo '默认不得安装' >&2; exit 1; fi
 expect_stop '指定' ./field-install.sh --install
+expect_stop '指定' ./field-install.sh --reuse-installed
+expect_stop '找不到' ./field-install.sh --reuse-installed "${g[@]}"
 expect_stop '授权' ./field-install.sh --install --glass denied --adb "$work/adb"
 expect_stop '角色' ./field-install.sh --install --glass fixture-202 --adb "$work/adb"
 SCENARIO=full expect_stop '空间' ./field-install.sh --install "${g[@]}"
+SCENARIO=full expect_stop '空间' ./field-install.sh --install --reuse-installed "${g[@]}"
 SCENARIO=old expect_stop 'API' ./field-install.sh --install "${g[@]}"
 expect_stop '证书' ./field-install.sh "${g[@]}" --install --cert-sha256 "$(printf '%064d' 1)"
 expect_stop '包名' ./field-install.sh "${g[@]}" --install --glass-package invalid.pkg
 expect_stop 'Release' ./field-install.sh "${g[@]}" --variant release --install
 expect_stop 'AK/SK' ./field-install.sh --install "${dual[@]}"
 expect_stop '私有' ./sync-candidate.sh --out ../artifacts/public
-./field-install.sh --install "${g[@]}" > "$work/installed"
+./field-install.sh --install --reuse-installed "${g[@]}" > "$work/installed"
 grep -Fq 'glass install -r' "$work/invocations"
+: > "$work/invocations"
+SCENARIO=full ./field-install.sh --install --reuse-installed "${g[@]}" > "$work/reused"
+grep -Fq '跳过安装' "$work/reused"
+./field-install.sh --reuse-installed "${g[@]}" > "$work/matched"
+if grep -q ' install ' "$work/invocations"; then echo '重连重复安装'; exit 1; fi
+echo "重连复用完全一致的 APK，未执行重装"
 ./field-install.sh "${g[@]}" > "$work/upgrade"
 grep -Fq '同签名' "$work/upgrade"
 ./field-diagnostics.sh "${g[@]}" --out "simulated-diag-${work##*.}" >"$work/diagnostics-path"

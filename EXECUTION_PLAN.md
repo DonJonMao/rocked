@@ -12,6 +12,7 @@
 - `python3 -B server/tests/isolated_roundtrip.py` 通过 125 项 API 测试、单独的 `InspectionServerLiveTest` 和三条 HTTPS 路径。每条 123 个任务、1,703 个步骤和 9 张模拟照片。重复提交只归档一次。测试依赖有一条 Starlette 的 httpx 弃用提示。
 - 在 `android/` 运行 `./host-smoke.sh --offline --max-workers=3`，Debug 和 Release 各通过 238 项，默认各跳过 1 项在线测试，已在独立 HTTPS 回环中补跑。导出 8 项、封包 1 项、台账 4 项、模拟 ADB 与签名检查通过。Lint 无错误，仍有第三方依赖、兼容属性、同步持久化等告警。巡检客户端面对不受信任证书时，在任何 HTTP 内容发出前即停止。
 - `python3 -B profile-smoke.py --offline` 连续切换四套配置，检查两端 APK 字节、构建字段访问和 CA 隔离。三项按需启用的 Robolectric 界面测试覆盖直连登录与申请退单、手机登录与领取、专用眼镜重启与恢复。
+- 新增 USB 员工包安装与重连工具，修正随包说明中的旧版本号。运行 `python3 -B -m unittest deploy.test_connect_usb`，7 项通过。模拟 ADB 核对首次安装、相同 APK 重连、转发冲突及启动失败清理。未触碰真机。
 - 仍需现场核验目标网络到网关的入站连通、企业固件与相机服务、蓝牙及 P2P、正式签名和真机断网恢复。SSH 访问可用，独立 Wi-Fi 未验收。没有在员工设备安装或更改网络设置。
 
 ## 2026-12-29 · Glass 3 0.2.1 版本代码 6

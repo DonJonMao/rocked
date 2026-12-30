@@ -110,6 +110,29 @@ python3 deploy/console_tunnel.py operator@server.example --port 22 --ca /private
 
 SSH 密码由 OpenSSH 在终端读取。启动器通过 SSH 在内存中取得管理令牌，为浏览器生成临时的本机凭证。仅绑定回环地址，转发至网关时验证 HTTPS 证书。关闭窗口或按 Control+C 结束访问，最长 8 小时。该管理通道不会使外部 Wi-Fi 自动可达。若需 USB 演练，另外准备以 `https://127.0.0.1:28443/api/inspection` 为地址的专用眼镜包，对指定已授权设备使用 `adb -s SERIAL reverse tcp:28443 tcp:28443`。演练结束后只移除本次建立的转发。
 
+## USB 员工版连接与重连
+
+先在私有配置中将 `inspection.directUrl` 设为 `https://127.0.0.1:28443/api/inspection`，将 `android.glassApplicationId` 设为单独包名，例如 `com.example.inspection.employee.usb`。按上文准备调试 CA 公共证书，用本版本的工具生成眼镜专用包。下列命令从仓库根目录执行。
+
+```bash
+(
+  cd android
+  ./gradlew -PfieldConfig=.private/usb.properties -PglassCommissioningCa=true :glass-app:assembleDebug
+  ./sync-candidate.sh --glass-only --glass-package com.example.inspection.employee.usb
+)
+```
+
+核对来源、证书指纹与交付清单，将上一步输出的私有目录记为 `USB_BUNDLE`。保持管理通道开启，连接唯一一副已授权 USB 的眼镜。首次安装或升级时显式追加 `--install`。仅重连时可省略，脚本会要求已装 APK 与交付件完全一致。
+
+```bash
+python3 -B deploy/connect_usb.py --bundle "$USB_BUNDLE" --ca "$GATEWAY_CA" \
+  --package com.example.inspection.employee.usb --cert-sha256 "$CERT" --install
+```
+
+脚本在访问设备前验证本机 HTTPS 健康状态。端口已被占用时停止，不覆盖原转发。安装前复用随包校验，核对角色、版本、签名和摘要，已安装相同 APK 时不重装。脚本启动员工应用，按回车结束本次连接。退出时只移除仍指向原目标的本次转发。拔线后可重新运行。USB 调试包与 Wi-Fi 包的草稿不互通，先完成原包同步再切换。以上步骤会接入实际指定的服务器，演练时使用隔离环境。
+
+不接触设备的主机检查可运行 `python3 -B -m unittest deploy.test_connect_usb` 与 `(cd android && ./field-script-smoke.sh)`。后者需要已编译的 APK。
+
 ## API 索引
 
 所有业务接口在 `/api/inspection` 下。除登录码兑换外使用 Bearer 鉴权，登录码、令牌不放在 URL 中。管理 API 用管理员凭证，员工 API 用员工会话。

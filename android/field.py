@@ -242,6 +242,7 @@ class Device:
         self.role = role
         self.apk, self.info = artifact
         self.pkg = self.info["package"]
+        self.matches = False
         self.adb = [args.adb or tool("adb"), "-s", getattr(args, role)]
 
     def command(self, *args, reason="无法读取设备信息，请检查授权"):
@@ -266,11 +267,12 @@ class Device:
             _, pkg, version, _ = badging(previous)
             require(pkg == self.pkg, "已装包名不符")
             require(version <= self.info["code"], "禁止降级，请使用同签名更高版本")
+            self.matches = digest(previous) == self.info["sha256"]
             if exact:
-                require(digest(previous) == self.info["sha256"], "已安装 APK 与指定变体摘要不符")
+                require(self.matches, "已安装 APK 与指定变体摘要不符")
         return version
 
-    def check(self, diagnose=False):
+    def check(self, diagnose=False, reuse=False):
         require(self.command("get-state") == "device", "设备不可用或未授权")
         def prop(key):
             return self.shell("getprop", "ro." + key)
@@ -301,7 +303,9 @@ class Device:
                 print("未识别到完整企业 OTA 标记，须核实系统和厂商开放能力。不会变更固件。")
         version = self.installed_version(exact=diagnose)
         print("首装" if version is None else f"同签名，现有版本代码 {version}")
-        if not diagnose:
+        # Reopening the existing app never stages an APK. Allow synchronization
+        # even if this device no longer has room for an upgrade.
+        if not diagnose and not (reuse and self.matches):
             space = self.shell("df", "-k", "/data").splitlines()
             values = space[-1].split() if space else []
             require(len(values) >= 5 and values[3].isdigit() and
@@ -341,6 +345,7 @@ def main():
     parser.add_argument("--phone", metavar="SERIAL", help="指定后进入双设备模式")
     parser.add_argument("--adb", metavar="PATH")
     parser.add_argument("--install", action="store_true", help="核对通过后执行 adb install -r")
+    parser.add_argument("--reuse-installed", action="store_true", help="精确匹配时跳过重装，没有 --install 时要求匹配")
     parser.add_argument("--require-device", action="store_true")
     parser.add_argument("--require-release", action="store_true")
     parser.add_argument("--require-signed", action="store_true")
@@ -361,6 +366,8 @@ def main():
         args.variant = "release"
     args.variant = args.variant or "debug"
     require(not args.install or args.action in ("field-install", "field-commission"), "此脚本禁止安装")
+    require(not args.reuse_installed or (args.action == "field-install" and args.glass),
+            "--reuse-installed 仅用于 field-install，须指定 --glass")
     require(not args.allow_unsigned or
             (args.action == "release-check" and not args.require_signed and not BUNDLE and not args.glass),
             "仅源码 Release 检查可检查未签名构建")
@@ -394,10 +401,14 @@ def main():
         return
     devices = [Device(args, role, artifact) for role, artifact in artifacts.items()]
     for device in devices:
-        device.check(diagnose=args.action == "field-diagnostics")
+        device.check(diagnose=args.action == "field-diagnostics" or (args.reuse_installed and not args.install),
+                     reuse=args.reuse_installed)
     if args.install:
         for device in devices:
-            device.install()
+            if args.reuse_installed and device.matches:
+                print(f"{device.role} 已安装相同 APK，跳过安装，保留当前会话。")
+            else:
+                device.install()
     if args.action == "field-diagnostics" or (args.action == "field-commission" and args.install):
         target = private_dir("diagnostics", args.out)
         summary = {"variant": args.variant, "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
