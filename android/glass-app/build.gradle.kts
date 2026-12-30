@@ -19,7 +19,9 @@ fun buildConfigString(key: String): String {
         .replace("\"", "\\\"")
         .replace("\r", "\\r")
         .replace("\n", "\\n")
-    return "\"$value\""
+    // Keep deployment values out of Kotlin's inlined Java constants when
+    // switching between a private APK and an ordinary build in this checkout.
+    return "String.valueOf(\"$value\")"
 }
 
 val directUrl = localSecrets.getProperty("inspection.directUrl", "").trim()
@@ -69,7 +71,7 @@ android {
         versionCode = 7
         versionName = "0.2.1"
         buildConfigField("String", "DIRECT_URL", buildConfigString("inspection.directUrl"))
-        buildConfigField("boolean", "EMPLOYEE_COMPANION", employeeCompanion.toString())
+        buildConfigField("boolean", "EMPLOYEE_COMPANION", "Boolean.parseBoolean(\"$employeeCompanion\")")
         resValue("string", "inspection_glass_label", when {
             directUrl.isNotBlank() && URI(directUrl).host == "127.0.0.1" -> "员工巡检 USB"
             directUrl.isNotBlank() -> "员工巡检 Wi-Fi"

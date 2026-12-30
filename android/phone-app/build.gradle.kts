@@ -39,7 +39,9 @@ fun buildConfigString(key: String): String {
         .replace("\"", "\\\"")
         .replace("\r", "\\r")
         .replace("\n", "\\n")
-    return "\"$value\""
+    // Keep deployment values out of Kotlin's inlined Java constants when
+    // switching between a private APK and an ordinary build in this checkout.
+    return "String.valueOf(\"$value\")"
 }
 
 val phoneApplicationId = localSecrets.getProperty("android.phoneApplicationId", "com.inspection.demo.phone")
@@ -80,7 +82,7 @@ android {
         buildConfigField("String", "ROKID_APP_SECRET", buildConfigString("rokid.appSecret"))
         buildConfigField("String", "ROKID_CLIENT_ID", buildConfigString("rokid.clientId"))
         buildConfigField("String", "REPORT_SYNC_URL", buildConfigString("inspection.syncUrl"))
-        buildConfigField("boolean", "EMPLOYEE_RELAY", employeeRelay.toString())
+        buildConfigField("boolean", "EMPLOYEE_RELAY", "Boolean.parseBoolean(\"$employeeRelay\")")
         // Server bearer credentials do not belong in an APK, including Debug.
         val paired = listOf("rokid.appId", "rokid.appSecret").all { key ->
             val value = localSecrets.getProperty(key, "").trim()
