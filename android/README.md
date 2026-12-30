@@ -1,9 +1,13 @@
 # Glass 3 巡检 Android 工程
 
-0.2.1（versionCode 6）包含共享协议 `:protocol`、眼镜 `:glass-app` 和 Android 手机 `:phone-app`。眼镜首次启动可直接选择本机巡检，已有未完成任务时先恢复原来源。手机派单需要两端配套升级。眼镜的本机保存、手机的步骤确认和服务器的最终接收分开记录。
+0.2.1（versionCode 7）包含共享协议 `:protocol`、眼镜 `:glass-app` 和 Android 手机 `:phone-app`。默认演练包首次启动可直接选择本机巡检，已有未完成任务时先恢复原来源。手机派单需要两端配套升级。眼镜的本机保存、手机的步骤确认和服务器的最终接收分开记录。
+
+员工巡检采用专用构建。参见 [管理端、直连与中转配置](../deploy/EMPLOYEE.md) 和 [同步合约](REPORT_SYNC_CONTRACT.md)。现场员工包需与演练包区分包名。禁止把管理令牌、个人登录码或服务器密码放入构建参数。
 
 | 场景 | 入口 | 需要 |
 | --- | --- | --- |
+| 眼镜直连 | 眼镜“员工登录” | `inspection.directUrl`、可达且证书受信的 HTTPS 服务、管理员签发的一次性登录码 |
+| 员工手机中转 | 手机“员工登录”与眼镜“接收员工任务” | `inspection.employeeRelay=true`、`inspection.syncUrl`、厂商授权及受控配对设备 |
 | 本机演练 | 眼镜“本机巡检” | APK、设备可安装原生应用、镜腿可用。默认内置演示目录 |
 | 拍照留证 | 步骤中的拍照动作 | 相机权限、适配的厂商系统服务、可用存储，现场单独核验 |
 | Android 派单 | 眼镜“接收手机任务”与手机端 | 兼容的 Glass 3 系统、Android 手机和厂商 AK/SK，蓝牙与 P2P 分开检查 |
@@ -101,3 +105,9 @@ python3 build-catalog.py --mapping .private/site-example.json
 双端正式包省略 `--glass-only`，需要手机凭据。未签名构建只能运行 `--allow-unsigned` 做主机检查。源码脚本默认 Debug，正式安装显式指定 `--variant release --cert-sha256 "$CERT"`。打包时未显式指定 `--out` 将生成唯一目录，指定时仅可给 `.private/` 下未使用过的目录名。
 
 2026 年 11 月的测试记录与候选哈希仅用于历史溯源，可查 `git show 9a82ba7:android/README.md`。本次安装使用所选私有包内的 `build.json` 与 `SHA256SUMS`，与交付说明中的独立摘要交叉核对。
+
+## 防止连续构建沿用上一次的配置
+
+在 `android/` 运行 `python3 -B profile-smoke.py --offline`。脚本使用四套合成参数连续构建 Debug 包，逐项检查 APK 中的配置、是否误带调试 CA，以及两端 Activity 是否在运行时读取配置。需要本地依赖缓存和 JDK 17 的 `javap`。最后一次生成普通演练包。请先把要保留的私有 APK 放到单独的受控目录。
+
+同一工作树切换私有包、演示包和可选界面测试时，构建字段由 Java 在运行时初始化。此工程关闭 Kotlin 增量编译，以避免旧私有配置或移除的测试类残留。仍可使用 Gradle 的任务级缓存。

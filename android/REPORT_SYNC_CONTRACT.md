@@ -1,5 +1,13 @@
 # 巡检报告同步接口约定
 
+## 受管模式与版本代码 7
+
+眼镜直连和员工手机中转均由服务器授权。以 `/api/inspection` 为根路径，管理员调用 `POST /pairings` 签发与员工、终端绑定的一次性码。员工通过 `POST /sessions` 登录，用返回的短期 Bearer 访问本人任务。先持久化快照再 `POST /tasks/{id}/ack`。进度走 `POST /tasks/{id}/progress`，报告与原图仍按下述三阶段协议上传。退单申请走 `POST /tasks/{id}/return-request`，由管理员决定。详见 [接口、权限与恢复](../deploy/EMPLOYEE.md)。
+
+下文的固定终端令牌、手机自行退单和本地导出规则仅适用于旧兼容模式及演练包。受管部署关闭固定终端令牌。
+
+## 兼容协议
+
 > 2026-11-17 服务器模式扩展：当前客户端依次执行本文的报告 POST、每张照片的 PUT、最后 finalize。**报告 POST 的 2xx 只代表元数据已接收，整份报告须在 finalize 2xx 后才标为 succeeded。** 接口实现见 [server/app.py](../server/app.py)，本机验证见[回环测试](../server/tests/README.md)。早期仅上传 JSON 的候选 APK 不能完成新增照片归档。
 
 ## 退单与恢复（版本代码 6）
